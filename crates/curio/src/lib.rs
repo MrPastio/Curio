@@ -6,8 +6,10 @@
 pub mod core;
 pub mod img;
 pub mod ink;
+pub mod leaf;
 pub mod np;
 pub mod par;
 pub mod raster;
 pub mod rng;
+pub mod warp;
 mod ziggurat;

@@ -15,9 +15,10 @@ use curio::rng::Rng;
 
 mod conv;
 mod ink_py;
+mod leaf_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
-fn border_of(name: &str) -> PyResult<Border> {
+pub(crate) fn border_of(name: &str) -> PyResult<Border> {
     Ok(match name {
         "replicate" => Border::Replicate,
         "reflect101" | "default" => Border::Reflect101,
@@ -178,5 +179,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nearest_valid, m)?)?;
     m.add_class::<PyRng>()?;
     ink_py::register(m)?;
+    leaf_py::register(m)?;
     Ok(())
 }

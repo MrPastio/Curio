@@ -1,9 +1,20 @@
 //! Перевод массивов NumPy в срезы Rust и обратно.
 
-use numpy::ndarray::{ArrayD, IxDyn};
-use numpy::{IntoPyArray, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use std::borrow::Cow;
+
+use numpy::ndarray::{ArrayD, Dimension, IxDyn};
+use numpy::{Element, IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
+
+/// Плоские данные массива в порядке C: без копии, если массив непрерывный.
+pub fn flat<'a, T: Element + Copy, D: Dimension>(r: &'a PyReadonlyArray<'_, T, D>) -> Cow<'a, [T]> {
+    match r.as_slice() {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(r.as_array().iter().copied().collect()),
+    }
+}
 
 /// Картинка float как плоский f32 с формой и исходным типом.
 pub struct F32Arr {
@@ -87,6 +98,16 @@ pub fn read_i64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
 
 /// Точки `(n, 2)` из любого объекта, похожего на массив.
 pub fn read_pts(obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
+    // Быстрый путь: список или кортеж пар-кортежей — без NumPy.
+    if let Ok(seq) = obj.cast::<PyList>() {
+        if let Some(p) = seq.iter().map(|i| i.extract::<(f64, f64)>().ok().map(|(x, y)| [x, y])).collect::<Option<Vec<_>>>() {
+            return Ok(p);
+        }
+    } else if let Ok(seq) = obj.cast::<PyTuple>() {
+        if let Some(p) = seq.iter().map(|i| i.extract::<(f64, f64)>().ok().map(|(x, y)| [x, y])).collect::<Option<Vec<_>>>() {
+            return Ok(p);
+        }
+    }
     let v = read_f64(obj)?;
     if v.len() % 2 != 0 {
         return Err(PyValueError::new_err("нужны точки формы (n, 2)"));

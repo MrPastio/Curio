@@ -12,5 +12,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 curio.workspace = true
+cairo-rs.workspace = true
 numpy.workspace = true
 pyo3.workspace = true

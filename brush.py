@@ -1,17 +1,17 @@
-"""Общий холст Cairo для рисованной анимации. Пример в README движка.
+"""Общий холст для рисованной анимации. Пример в README движка.
 
 Здесь общие кисти, листы и их композиция; дизайн персонажей, декорации и постановка — в проекте.
+Рисует ядро `curio._native` (cairo из Rust); `Leaf.s` и `Leaf.c` — те же поверхность и контекст
+в виде объектов cairocffi, для своих операций cairo поверх кистей.
 """
 
 from contextlib import contextmanager
 from functools import lru_cache
-from math import hypot, pi
 
 import cairocffi as cr
-import cv2
 import numpy as np
 
-from .ink import stroke_poly, svg
+from . import _native
 from .post import text_mask
 
 
@@ -31,18 +31,13 @@ def grad(x, y, u, v, *colors):
     return g
 
 
-@lru_cache(1024)
-def paths(q):
-    return tuple(a.tolist() for a in svg(q, step=2))
-
-
-@lru_cache(512)
-def stroke(q, w):
-    return [
-        l.tolist()
-        for a in paths(q)
-        for l in stroke_poly(a, w, tin=0.33, tout=0.52, cap=False)
-    ]
+def _paint(col):
+    """Цвет RRGGBB как есть, узор cairocffi — адресом для ядра."""
+    if isinstance(col, str):
+        return col
+    if isinstance(col, cr.Pattern):
+        return int(cr.ffi.cast("uintptr_t", col._pointer))
+    raise TypeError(f"цвет — строка RRGGBB или узор cairo, а не {type(col).__name__}")
 
 
 class Leaf:
@@ -56,153 +51,97 @@ class Leaf:
         ):
             raise ValueError("base должен быть массивом uint8 высота × ширина × 4")
         self.px = np.zeros((h, w, 4), np.uint8) if base is None else base.copy()
-        h, w = self.px.shape[:2]
-        self.s = cr.ImageSurface.create_for_data(self.px, cr.FORMAT_ARGB32, w, h)
-        self.c = cr.Context(self.s)
-        self.c.set_line_cap(cr.LINE_CAP_ROUND)
-        self.c.set_line_join(cr.LINE_JOIN_ROUND)
+        self._n = _native.Leaf(self.px)
+        self._s = self._c = None
+
+    @property
+    def s(self):
+        """Поверхность cairocffi (та же память, что px)."""
+        if self._s is None:
+            p = cr.ffi.cast("cairo_surface_t *", self._n.surface_ptr)
+            self._s = cr.Surface._from_pointer(p, incref=True)
+        return self._s
+
+    @property
+    def c(self):
+        """Контекст cairocffi (то же состояние, что у кистей)."""
+        if self._c is None:
+            p = cr.ffi.cast("cairo_t *", self._n.context_ptr)
+            self._c = cr.Context._from_pointer(p, incref=True)
+        return self._c
 
     @contextmanager
     def at(self, x=0, y=0, z=1, r=0, sy=None):
         """Локальное начало, поворот в радианах, масштаб по X и Y."""
-        c = self.c
-        c.save()
+        self._n.push(x, y, z, r, z if sy is None else sy)
         try:
-            c.translate(x, y)
-            c.rotate(r)
-            c.scale(z, z if sy is None else sy)
             yield
         finally:
-            c.restore()
+            self._n.pop()
 
     def stamp(self, leaf, x=0, y=0, a=1):
         """Положить готовый лист в локальных координатах по левому верхнему углу."""
-        with self.c:
-            self.c.set_source_surface(leaf.s, x, y)
-            self.c.paint_with_alpha(a)
+        self._n.stamp(leaf._n, x, y, a)
 
     def trace(self, q):
-        c = self.c
-        if isinstance(q, str):
-            if q.startswith("M"):
-                for line in paths(q):
-                    self.trace(line)
-            else:
-                raise ValueError(q)
-        else:
-            c.move_to(*q[0])
-            for p in q[1:]:
-                c.line_to(*p)
+        self._n.trace(q)
 
     @contextmanager
     def clip(self, q):
-        with self.c:
-            self.trace(q)
-            self.c.clip()
+        self._n.clip_push(q)
+        try:
             yield
+        finally:
+            self._n.pop()
 
     def pigment(self, col, a=1):
-        if isinstance(col, str):
-            self.c.set_source_rgba(*rgb(col), a)
-        elif a != 1 and isinstance(col, cr.LinearGradient):
-            faded = cr.LinearGradient(*col.get_linear_points())
-            for stop, red, green, blue, alpha in col.get_color_stops():
-                faded.add_color_stop_rgba(stop, red, green, blue, alpha * a)
-            self.c.set_source(faded)
-        else:
-            self.c.set_source(col)
+        self._n.pigment(_paint(col), a)
 
     def shape(self, q, col, a=1):
-        self.trace(q)
-        self.pigment(col, a)
-        self.c.fill()
+        self._n.shape(q, _paint(col), a)
 
     def line(self, q, col, w=1, a=1):
-        self.trace(q)
-        self.pigment(col, a)
-        self.c.set_line_width(w)
-        self.c.stroke()
+        self._n.line(q, _paint(col), w, a)
 
     def ink(self, q, col, w=1, a=1):
-        if isinstance(q, str):
-            for l in stroke(q, w):
-                self.shape(l, col, a)
-        else:
-            v = stroke_poly(q, w, tin=0.34, tout=0.52, cap=False)
-            for poly in v:
-                self.shape(poly.tolist(), col, a)
+        self._n.ink(q, _paint(col), w, a)
 
     def dot(self, x, y, rx, ry, col, a=1, r=0):
-        with self.at(x, y, rx, r, ry):
-            self.c.arc(0, 0, 1, 0, 2 * pi)
-            self.pigment(col, a)
-            self.c.fill()
+        self._n.dot(x, y, rx, ry, _paint(col), a, r)
 
     def glow(self, x, y, rx, ry, col, a=1, r=0):
-        with self.at(x, y, rx, r, ry):
-            g = cr.RadialGradient(0, 0, 0, 0, 0, 1)
-            for u, v in ((0, 1), (0.4, 0.69), (0.78, 0.15), (1, 0)):
-                g.add_color_stop_rgba(u, *rgb(col), a * v)
-            self.c.rectangle(-1, -1, 2, 2)
-            self.c.set_source(g)
-            self.c.fill()
+        self._n.glow(x, y, rx, ry, col, a, r)
 
     def mark(self, x, y, u, v, w, col, a=1):
-        dx, dy = u - x, v - y
-        k = w * 0.5 / max(0.01, hypot(dx, dy))
-        self.shape(
-            [
-                (x, y),
-                (x + 0.37 * dx - dy * k, y + 0.37 * dy + dx * k),
-                (u, v),
-                (x + 0.43 * dx + dy * k, y + 0.43 * dy - dx * k),
-            ],
-            col,
-            a,
-        )
+        self._n.mark(x, y, u, v, w, _paint(col), a)
 
     def hair(self, x, y, u, v, dx, dy, w, col, a=1):
-        length = max(0.01, hypot(x - u, y - v))
-        ox = (y - v) / length * w * 0.68
-        oy = (u - x) / length * w * 0.68
-        mx = (x + u) / 2 + dx
-        my = (y + v) / 2 + dy
-        c = self.c
-        c.move_to(x, y)
-        c.curve_to(x * 0.5 + 0.5 * mx, y * 0.5 + 0.5 * my, mx - ox, my - oy, u, v)
-        c.curve_to(
-            mx + ox, my + oy, x * 0.5 + 0.5 * mx + ox, y * 0.5 + 0.5 * my + oy, x, y
-        )
-        self.pigment(col, a)
-        c.fill()
+        self._n.hair(x, y, u, v, dx, dy, w, _paint(col), a)
 
     def sign(self, x, y, size, ink, a=1):
         self.label("MrPastio", x, y, size, ink, a, "Caveat[wght].ttf")
 
     def label(self, text, x, y, size, ink, a=1, font="SofiaSans[wght].ttf"):
         """Общая надпись для реквизита и реплик. Якорь в центре."""
-        surf, w, h = _letters(text, size, font)
-        self.pigment(ink, a)
-        self.c.mask_surface(surf, x - w / 2, y - h / 2)
+        m, w, h = _letters(text, size, font)
+        self._n.mask_a8(m, x - w / 2, y - h / 2, _paint(ink), a)
 
 
 @lru_cache(96)
 def _letters(text, size, font):
-    m = text_mask(text, size, font)
+    """Маска надписи uint8 и её ширина и высота."""
+    m = (text_mask(text, size, font) * 255).astype(np.uint8)
+    m.flags.writeable = False
     h, w = m.shape
-    data = np.zeros((h, (w + 3) // 4 * 4), np.uint8)
-    data[:, :w] = m * 255
-    return cr.ImageSurface.create_for_data(data, cr.FORMAT_A8, w, h), w, h
+    return m, w, h
 
 
 def over(back, front):
     """Фон и передний план в формате Leaf.px, включая полупрозрачные листы."""
-    m = cv2.merge([255 - front[:, :, 3]] * 4)
-    return cv2.add(cv2.multiply(back, m, scale=1 / 255), front)
+    return _native.over_u8(back, front)
 
 
 def pan(img, x, y, z, angle=0, size=(1920, 1080)):
     """Камера с центром (x,y) на листе. Угол в градусах, size = (ширина, высота)."""
-    m = cv2.getRotationMatrix2D((x, y), angle, z)
-    m[:, 2] += (size[0] / 2 - x, size[1] / 2 - y)
-    return cv2.warpAffine(img, m, size, flags=cv2.INTER_LINEAR)
+    m = _native.pan_matrix(x, y, z, angle, size[0], size[1])
+    return _native.warp_affine(img, m, size[0], size[1])
