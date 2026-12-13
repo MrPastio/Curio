@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .. import _native
 from .geom import X, Y, Z, unit, v3
 from .look import Mat, brush_line, surface_line
 from .volume import FreeSection, Section, Surface, densify
@@ -40,8 +41,23 @@ class Prop:
         return self
 
 
+class _ContactProp(Prop):
+    def sdf(self, P):
+        return self._solid().distance(np.asarray(P, float))
+
+    def _solid(self):
+        return _native.Solid(self.at, np.asarray(self.R, float).tolist(), *self._shape())
+
+
+def solid_for(sdf):
+    """Снимок формы в текущей позе. Пользовательские поля вызываем как есть."""
+    if getattr(sdf, '__func__', None) is _ContactProp.sdf:
+        return sdf.__self__._solid()
+    return None
+
+
 @dataclass
-class Bundle(Prop):
+class Bundle(_ContactProp):
     """Свёрток (узелок): ткань вокруг мягкого груза, узел сверху, перевязка крест-накрест."""
 
     size: tuple = (16.0, 11.0, 10.0)  # полуоси x, y, z, см
@@ -74,9 +90,8 @@ class Bundle(Prop):
         return [Surface(f"{self.name}", [densify(body, 2), densify(knot, 2)] + [densify(e, 2) for e in ears],
                         self.mat, self.name, streak=False, decor=[bands])]
 
-    def sdf(self, P):
-        q = self.local(P) / np.array(self.size)
-        return (np.linalg.norm(q, axis=1) - 1.0) * min(self.size)
+    def _shape(self):
+        return "ellipsoid", self.size
 
     def side(self, s):
         """Точка и нормаль на боку свёртка (s=+1 — по +x) — куда класть ладонь."""
@@ -89,7 +104,7 @@ class Bundle(Prop):
 
 
 @dataclass
-class Bench(Prop):
+class Bench(_ContactProp):
     """Скамья: доска на четырёх ножках. at — середина пола под скамьёй, ось X — вдоль доски."""
 
     length: float = 140.0
@@ -129,17 +144,15 @@ class Bench(Prop):
                 u, v = cam.xy(q[None])[0]
                 leaf.label(self.sign, u, v, max(6, 2.4 * k), p.surf.mat.deep, 0.55)
 
-    def sdf(self, P):
-        q = self.local(P) - np.array([0, 0, self.height - self.thick / 2])
-        d = np.abs(q) - np.array([self.length / 2, self.width / 2, self.thick / 2])
-        return np.linalg.norm(np.maximum(d, 0), axis=1) + np.minimum(d.max(axis=1), 0)
+    def _shape(self):
+        return "box", (self.length / 2, self.width / 2, self.thick / 2), self.height - self.thick / 2
 
     def seat_z(self):
         return self.at[2] + self.height
 
 
 @dataclass
-class Cup(Prop):
+class Cup(_ContactProp):
     """Кружка: цилиндр со скруглённым дном и ручка. at — центр дна."""
 
     r: float = 4.2
@@ -159,12 +172,8 @@ class Cup(Prop):
                 Surface(f"{self.name}.handle", [hd], self.mat, self.name, streak=False,
                         joins=((self.name, self.to((self.r, 0, self.h * 0.55)), 3.0),))]
 
-    def sdf(self, P):
-        q = self.local(P)
-        dr = np.linalg.norm(q[:, :2], axis=1) - self.r
-        dz = np.abs(q[:, 2] - self.h / 2) - self.h / 2
-        d = np.stack([dr, dz], 1)
-        return np.linalg.norm(np.maximum(d, 0), axis=1) + np.minimum(d.max(axis=1), 0)
+    def _shape(self):
+        return "cylinder", (self.r, self.r, self.h)
 
 
 GRAPHITE = Mat("4e5160", "363846", "252632", "171720", "0b0b10", bounce="3c4152", sheen="b9c4dc", gloss=0.45, wrap=0.08, name="graphite")
@@ -194,7 +203,7 @@ def _rounded_rect(a, b, r, K):
 
 
 @dataclass
-class Phone(Prop):
+class Phone(_ContactProp):
     """Телефон: плоский брусок со скруглёнными углами и рёбрами. at — центр; оси предмета: x — ширина,
     y — длина (верх экрана к +y), z — нормаль экрана.
 
@@ -299,6 +308,5 @@ class Phone(Prop):
             mid = cam.xy(self.screen_point(0.3, 0.25)[None])[0]
             leaf.glow(*mid, 0.9 * k * self.w, 0.12 * k * self.w, self.mat.sheen, 0.12, -0.6)
 
-    def sdf(self, P):
-        q = np.abs(self.local(P)) - np.array([self.w / 2 - self.edge, self.l / 2 - self.edge, self.d / 2 - self.edge])
-        return np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(axis=1), 0) - self.edge
+    def _shape(self):
+        return "box", (self.w / 2, self.l / 2, self.d / 2), 0., self.edge

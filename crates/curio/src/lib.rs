@@ -12,6 +12,7 @@
 pub mod core;
 pub mod fabric;
 pub mod geometry;
+pub mod hand;
 pub mod img;
 pub mod ink;
 pub mod leaf;

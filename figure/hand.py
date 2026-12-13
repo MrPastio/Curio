@@ -18,6 +18,7 @@ from math import radians
 
 import numpy as np
 
+from .. import _native
 from .geom import X, Y, Z, ortho_part, rot, unit, v3
 from .volume import Section, Surface, section
 
@@ -238,6 +239,18 @@ class HandGeo:
         return _on_finger(ph, 0.6, 0, side=-1, tip=True)
 
 
+def _digit(name):
+    if name == "thumb":
+        # Пястная кость переходит сразу к ширине первого сустава.
+        return THUMB_CMC, THUMB_L, (THUMB_W[0], *THUMB_W[2:]), 0., 0., True
+    return MCP[name], PHAL[name], WIDTH[name], SPREAD0[name], CONVERGE[name], False
+
+
+def _segments(name, angles):
+    data = _native.finger_segments(_digit(name), angles)
+    return [(v[:3], v[3:6], v[6:9], v[9:12], v[12], v[13]) for v in data]
+
+
 class Hand:
     """Кисть персонажа длиной length см. side — 'r' или 'l'."""
 
@@ -249,50 +262,10 @@ class Hand:
 
     # ---------- прямая кинематика в системе кисти (правой), затем в мир
     def _finger_local(self, name, mcp, pip, dip, spread):
-        base = v3(MCP[name])
-        d = v3(0, 0, -1)
-        n = v3(-1, 0, 0)
-        # Разведение — вокруг ладонной нормали, к большому пальцу (+y).
-        sp = SPREAD0[name] + spread
-        d = rot(n, radians(-sp)) @ d
-        d = unit(d)
-        # Ось сгиба наклонена: при сгибании палец сходится к основанию большого.
-        conv = CONVERGE[name] * min(1.0, max(0.0, mcp) / 90.0)
-        n = rot(d, radians(conv)) @ n
-        out = []
-        p = base.copy()
-        L = PHAL[name]
-        W = WIDTH[name]
-        for j, ang in enumerate((mcp, pip, dip)):
-            d, n = toward(d, n, ang)
-            q = p + d * L[j]
-            out.append((p.copy(), q.copy(), d.copy(), n.copy(), W[j], W[j + 1]))
-            p = q
-        return out
+        return _segments(name, (mcp, pip, dip, spread, 0.))
 
     def _thumb_local(self, spread, lift, twist, mcp, ip):
-        base = v3(THUMB_CMC)
-        d = v3(0, 0, -1)
-        d = rot(X, radians(spread)) @ d  # к большому пальцу (+y) в плоскости ладони
-        palm = v3(-1, 0, 0)
-        ax = np.cross(d, palm)
-        d = rot(ax, radians(lift)) @ d  # от ладони вперёд
-        d = unit(d)
-        n0 = unit(ortho_part(palm, d))
-        ul = unit(ortho_part(v3(0, -1, 0), d), fallback=n0)
-        sgn = 1.0 if np.dot(np.cross(n0, ul), d) >= 0 else -1.0
-        n = rot(d, radians(sgn * twist)) @ n0
-        L = THUMB_L
-        W = THUMB_W
-        out = []
-        p = base.copy()
-        for j, ang in enumerate((0.0, mcp, ip)):
-            if j:
-                d, n = toward(d, n, ang)
-            q = p + d * L[j]
-            out.append((p.copy(), q.copy(), d.copy(), n.copy(), W[j + 1] if j else W[0], W[j + 2] if j < 2 else W[4]))
-            p = q
-        return out
+        return _segments("thumb", (spread, lift, twist, mcp, ip))
 
     def solve(self, grip: Grip, wrist, R) -> HandGeo:
         notes = []
@@ -342,79 +315,25 @@ class Hand:
             raise ValueError("Шаг сгиба должен быть положительным")
         fingers = tuple(fingers)
         g = grip.copy()
-        tmp = HandGeo(self.side, self.q, v3(wrist), np.asarray(R, float), {}, [], g, [])
+        from .props import solid_for
+        target = solid_for(sdf)
+        if target is None:
+            def target(points, radii):
+                return bool(np.any(sdf(points) < radii))
 
-        def hits(segs):
-            pts, rad = [], []
-            for i, (a, b, _, normal, r0, r1) in enumerate(segs):
-                # Сдвиг центра подушечки и скругление кончика берём из того же
-                # профиля, что и при рисовании. Плоский торец задерживал хват в воздухе.
-                samples = CONTACT_TIP if i == len(segs) - 1 else CONTACT_SHAFT
-                for t, _, depth, pad in samples:
-                    r = r0 + (r1 - r0) * t
-                    pts.append(tmp.to_world(a + (b - a) * t + normal * (pad * r)))
-                    rad.append(r * self.q * depth)
-            dist = sdf(np.array(pts))
-            return np.any(dist < np.array(rad) * squeeze)
-
-        def close(angles, j, hi, segments, oppose=False):
-            # Найдя первый контакт, уточняем угол внутри последнего шага.
-            # Даже крупный шаг поиска не даёт ступенек по 3–4° в анимации.
-            def trial(delta):
-                a = list(angles)
-                a[j] += delta
-                if oppose:
-                    a[2] = min(LIMITS["t_twist"][1], a[2] + delta * 0.6)
-                return a
-
-            while angles[j] < hi:
-                span = min(step, hi - angles[j])
-                candidate = trial(span)
-                if hits(segments(candidate)):
-                    lo = 0.0
-                    while span - lo > 0.08:
-                        mid = (lo + span) * 0.5
-                        if hits(segments(trial(mid))):
-                            span = mid
-                        else:
-                            lo = mid
-                    return trial(lo)
-                angles = candidate
-            return angles
-
-        # Сначала разжать то, что уже в предмете (исходная поза могла быть согнута сильнее, чем
-        # позволяет форма): палец распрямляется от кончика к основанию, пока не выйдет наружу.
-        for name in fingers:
-            mcp, pip, dip, sp = g.f(name)
-            angs = [mcp, pip, dip]
-            los = [LIMITS["mcp"][0], LIMITS["pip"][0], LIMITS["dip"][0]]
-            for j in (2, 1, 0):
-                while angs[j] - step >= max(los[j], 0) and hits(self._finger_local(name, *angs, sp)[j:]):
-                    angs[j] -= step
-            g.fingers[name] = (angs[0], angs[1], angs[2], sp)
-        if thumb:
-            ts = list(g.thumb)
-            for j in (4, 3, 1):
-                lo = LIMITS[{1: "t_lift", 3: "t_mcp", 4: "t_ip"}[j]][0]
-                while ts[j] - step >= lo and hits(self._thumb_local(*ts)[1:] if j > 1 else self._thumb_local(*ts)):
-                    ts[j] -= step
-            g.thumb = tuple(ts)
-        for name in fingers:
-            mcp, pip, dip, sp = g.f(name)
-            angs = [mcp, pip, dip]
-            his = [LIMITS["mcp"][1], LIMITS["pip"][1], LIMITS["dip"][1]]
-            if limit is not None:
-                his = [min(h, limit) for h in his]
-            for j in range(3):
-                angs = close(angs, j, his[j], lambda a, name=name, sp=sp, j=j: self._finger_local(name, *a, sp)[j:])
-                # Если основная фаланга уже упёрлась, средняя всё равно может довернуть.
-            g.fingers[name] = (angs[0], angs[1], angs[2], sp)
-        if thumb:
-            ts = list(g.thumb)
-            for j, key in ((1, "t_lift"), (3, "t_mcp"), (4, "t_ip")):
-                start = 1 if j > 1 else 0
-                ts = close(ts, j, LIMITS[key][1], lambda a, start=start: self._thumb_local(*a)[start:], oppose=j == 1)
-            g.thumb = tuple(ts)
+        search = _native.Grasp(v3(wrist).tolist(), np.asarray(R, float).tolist(), self.q, self.m[0],
+                               (CONTACT_SHAFT, CONTACT_TIP), step, (squeeze, LIMITS["t_twist"][1]))
+        bounds = [(max(lo, 0), hi if limit is None else min(hi, limit))
+                  for lo, hi in (LIMITS[k] for k in ("mcp", "pip", "dip"))]
+        thumb_bounds = [LIMITS[k] for k in ("t_lift", "t_mcp", "t_ip")]
+        # Сначала освободить уже зажатые пальцы, затем закрыть их до касания.
+        for opening in (True, False):
+            for name in fingers:
+                angles = (*g.f(name), 0.)
+                result = search.search(_digit(name), angles, bounds, opening, target)
+                g.fingers[name] = tuple(result[:4])
+            if thumb:
+                g.thumb = tuple(search.search(_digit("thumb"), g.thumb, thumb_bounds, opening, target))
         return g
 
 

@@ -282,6 +282,10 @@ class Sdf:
 
     def depth(self, Q):
         Q = np.asarray(Q, float)
+        from .props import solid_for
+        solid = solid_for(self.fn)
+        if solid is not None:
+            return solid.depth(Q)
         d = self.fn(Q)
         h = 0.25
         g = np.stack([self.fn(Q + np.array(e) * h) - self.fn(Q - np.array(e) * h)
