@@ -1,5 +1,6 @@
 [package]
 name = "curio-py"
+description = "Python bindings of the Curio core (module curio._native)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -16,6 +16,11 @@ fn dist(a: Pt, b: Pt) -> f64 {
 
 /// Составная кубическая Безье `[p0, c1, c2, p1, c1, c2, p2, …]` (3n+1 точек) → ломаная.
 /// `closed`: контур замкнут (последняя точка — первая, её можно не повторять).
+/// Верхняя граница случайной фазы дрожи нажима: ровно 6.28, а не 2π — от неё зависят
+/// случайные фазы, а значит и готовые мазки.
+#[allow(clippy::approx_constant)]
+const PHASE_MAX: f64 = 6.28;
+
 pub fn bez(cp: &[Pt], step: f64, closed: bool) -> Vec<Pt> {
     let mut p = cp.to_vec();
     if closed && p.len() > 0 && (p.len() - 1) % 3 != 0 {
@@ -350,7 +355,7 @@ pub fn stroke_poly(q: &[Pt], w: f64, o: &Stroke) -> Option<Vec<Vec<Pt>>> {
     }
     if o.wn > 0.0 {
         let mut rs = Rng::new(o.seed);
-        let ph = [rs.uniform(0.0, 6.28), rs.uniform(0.0, 6.28), rs.uniform(0.0, 6.28)];
+        let ph = [rs.uniform(0.0, PHASE_MAX), rs.uniform(0.0, PHASE_MAX), rs.uniform(0.0, PHASE_MAX)];
         let (s0, s1, s2) = ((w * 6.0).max(4.0), (w * 2.3).max(2.0), (w * 0.9).max(1.0));
         for (v, &di) in ww.iter_mut().zip(&d) {
             *v *= 1.0

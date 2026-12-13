@@ -1,6 +1,6 @@
 [package]
 name = "curio"
-description = "Engine for hand-drawn 2D animation: ink brushes, engraving, lit cels, sound synthesis, rendering and film assembly"
+description = "Core of the Curio hand-drawn 2D animation engine: NumPy-compatible random numbers, shape raster, ink strokes, cairo canvas, camera warps, painter kernels, post-processing and ripple check"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,10 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 cairo-rs.workspace = true
 png.workspace = true
 rustfft.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
