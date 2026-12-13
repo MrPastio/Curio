@@ -9,9 +9,8 @@
 """
 import math
 import numpy as np
-import cv2
-import cairocffi as cairo
 
+from . import _native
 from .core import catmull, resample, normals, layer, blur, tile_noise, fbm
 
 # ---------------------------------------------------------------- фактуры мазка
@@ -36,17 +35,24 @@ def brush_tex(kind):
     T = fbm(TEX_SIZE, TEX_SIZE, sp['scale'], octaves=4, seed=sp['seed'], cache=False)
     L = int(sp['length'])
     if L > 1:
-        k = np.zeros((L | 1, L | 1), np.float32)
-        c = (L | 1) // 2
+        n = L | 1
+        k = np.zeros((n, n), np.float32)
+        c = n // 2
         dx, dy = math.cos(sp['angle']) * c, math.sin(sp['angle']) * c
-        cv2.line(k, (int(round(c - dx)), int(round(c - dy))), (int(round(c + dx)), int(round(c + dy))), 1.0, 1,
-                 cv2.LINE_AA)
-        T = cv2.filter2D(T, -1, k / k.sum(), borderType=cv2.BORDER_REFLECT)
+        for x, y in _native.line_points(n, n, (int(round(c - dx)), int(round(c - dy))),
+                                        (int(round(c + dx)), int(round(c + dy)))):
+            k[y, x] = 1.0
+        T = _native.filter2d(T, k / k.sum(), 'reflect')
     lo, hi = np.percentile(T, 2), np.percentile(T, 98)
     T = np.clip((T - lo) / max(1e-6, hi - lo), 0, 1)
     T = np.clip((T - 0.5) * sp['contrast'] + 0.5, 0, 1).astype(np.float32)
     _BRUSH[kind] = T
     return T
+
+
+def _f32(a):
+    """Покрытие для ядра: float32 (NumPy и так держит его во float32)."""
+    return np.asarray(a, np.float32)
 
 
 class Light:
@@ -100,32 +106,8 @@ class Painter:
 
     # ---------------------------------------------------------- маски
     def _mask(self, polys, pad, even_odd=False):
-        allp = np.vstack(polys)
-        m = int(pad) + 2
-        x0 = int(math.floor(allp[:, 0].min())) - m
-        y0 = int(math.floor(allp[:, 1].min())) - m
-        x1 = int(math.ceil(allp[:, 0].max())) + m
-        y1 = int(math.ceil(allp[:, 1].max())) + m
-        x0, y0 = max(x0, -m), max(y0, -m)
-        x1, y1 = min(x1, self.W + m), min(y1, self.H + m)
-        w, h = x1 - x0, y1 - y0
-        if w <= 1 or h <= 1:
-            return None
-        surf = cairo.ImageSurface(cairo.FORMAT_A8, w, h)
-        cr = cairo.Context(surf)
-        cr.set_antialias(cairo.ANTIALIAS_GOOD)
-        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD if even_odd else cairo.FILL_RULE_WINDING)
-        for p in polys:
-            if len(p) < 3:
-                continue
-            cr.move_to(p[0, 0] - x0, p[0, 1] - y0)
-            for q in p[1:]:
-                cr.line_to(q[0] - x0, q[1] - y0)
-            cr.close_path()
-        cr.fill()
-        surf.flush()
-        a = np.frombuffer(surf.get_data(), np.uint8).reshape(h, surf.get_stride())[:, :w].astype(np.float32) / 255.0
-        return a, x0, y0
+        """Маска многоугольников (пиксели кадра) с полем pad: (маска 0..1, x0, y0) или None."""
+        return _native.mask([np.asarray(p, np.float64) for p in polys], float(pad), even_odd, self.W, self.H)
 
     def _region(self, x0, y0, h, w):
         """Пересечение прямоугольника маски с кадром: срезы для кадра и для маски."""
@@ -141,21 +123,9 @@ class Painter:
     # ---------------------------------------------------------- освещение
     def _lightmap(self, m, puff_px, lit, light):
         L = light or self.light
-        flat = L.flat()
         if lit <= 0 or puff_px <= 0.5:
-            return np.broadcast_to(flat, m.shape + (3,)).astype(np.float32)
-        B = blur(m, puff_px)
-        gx = cv2.Sobel(B, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-        gy = cv2.Sobel(B, cv2.CV_32F, 0, 1, ksize=3) / 8.0
-        S = puff_px * 2.4
-        nx, ny = -gx * S, -gy * S
-        nz = np.ones_like(nx)
-        inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
-        lam = np.clip((nx * L.d[0] + ny * L.d[1] + nz * L.d[2]) * inv, 0, 1)
-        F = L.amb[None, None, :] + L.key[None, None, :] * lam[..., None]
-        if lit < 1:
-            F = flat * (1 - lit) + F * lit
-        return F
+            return np.broadcast_to(L.flat(), m.shape + (3,)).astype(np.float32)
+        return _native.lightmap(m, puff_px, lit, L.d.tolist(), L.key.tolist(), L.amb.tolist())
 
     # ---------------------------------------------------------- формы
     def shape(self, pts, col, *, closed=True, smooth=True, per=10, holes=(), puff=0.0, lit=1.0, light=None,
@@ -221,20 +191,7 @@ class Painter:
         if not emissive and mode in ('over',):
             C = C * self._lightmap(m, self.S(puff), lit, light)
         C = np.clip(C, 0, 4)
-        dst = self.buf[fy, fx]
-        aa = a[my, mx][..., None]
-        cc = C[my, mx]
-        if mode == 'over':
-            dst[..., :3] = dst[..., :3] * (1 - aa) + cc * aa
-            dst[..., 3:4] = dst[..., 3:4] * (1 - aa) + aa
-        elif mode == 'multiply':
-            dst[..., :3] *= (1 - aa + aa * cc)
-        elif mode == 'add':
-            dst[..., :3] += cc * aa
-            dst[..., 3:4] = np.maximum(dst[..., 3:4], np.clip(aa * cc.max(-1, keepdims=True), 0, 1))
-        elif mode == 'screen':
-            dst[..., :3] = 1 - (1 - dst[..., :3]) * (1 - cc * aa)
-            dst[..., 3:4] = np.maximum(dst[..., 3:4], aa)
+        _native.composite(self.buf, fx.start, fy.start, _f32(a[my, mx]), C[my, mx], mode, True)
         if keep:
             M = self.masks.get(keep)
             if M is None:
@@ -282,8 +239,7 @@ class Painter:
         xs = (np.arange(fx.start, fx.stop, dtype=np.float32) - ax) / self.k + TEX_OFF
         ys = (np.arange(fy.start, fy.stop, dtype=np.float32) - ay) / self.k + TEX_OFF
         X, Y = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
-        v = cv2.remap(T, X, Y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-        return v
+        return _native.remap(T, X, Y, 'reflect101')
 
     @staticmethod
     def _brush(a, v, st, soft_px):
@@ -311,17 +267,7 @@ class Painter:
             a = a * self.masks[clip][fy, fx]
         if tex is not None:
             a = self._brush(a, self._tex(tex, fy, fx), tex[1], soft_px)
-        col = np.asarray(col, np.float32)
-        dst = self.buf[fy, fx]
-        aa = a[..., None]
-        if mode == 'over':
-            dst[..., :3] = dst[..., :3] * (1 - aa) + col * aa
-            dst[..., 3:4] = dst[..., 3:4] * (1 - aa) + aa
-        elif mode == 'add':
-            dst[..., :3] += col * aa
-            dst[..., 3:4] = np.maximum(dst[..., 3:4], aa * float(col.max()))
-        elif mode == 'multiply':
-            dst[..., :3] *= (1 - aa + aa * col)
+        _native.composite(self.buf, fx.start, fy.start, _f32(a), np.asarray(col, np.float32), mode, False)
 
     def fill(self, polys, col, *, alpha=1.0, soft=0.0, mode='over', clip=None, lit=False, light=None, tex=None):
         """Несколько многоугольников (мир) одной маской — без двойного наложения на пересечениях."""
@@ -396,10 +342,8 @@ class Painter:
         if sc < 0.9:
             m = blur(m, 0.45 / sc)
         diag = int(math.hypot(w0, h0) * sc) + 4
-        M = cv2.getRotationMatrix2D((w0 / 2, h0 / 2), -math.degrees(rot), sc)
-        M[0, 2] += diag / 2 - w0 / 2
-        M[1, 2] += diag / 2 - h0 / 2
-        a = cv2.warpAffine(m, M, (diag, diag), flags=cv2.INTER_LINEAR)
+        M = _native.pan_matrix(w0 / 2, h0 / 2, sc, -math.degrees(rot), diag, diag)
+        a = _native.warp_affine(m, M, diag, diag)
         if blur_px > 0:
             a = blur(a, blur_px)
         P = self.P([xy])[0]
@@ -414,13 +358,8 @@ class Painter:
         c = np.asarray(col, np.float32)
         if lit:
             c = c * self.light.flat()
-        dst = self.buf[fy, fx]
-        aa = aa[..., None]
-        if mode == 'over':
-            dst[..., :3] = dst[..., :3] * (1 - aa) + c * aa
-            dst[..., 3:4] = dst[..., 3:4] * (1 - aa) + aa
-        elif mode == 'multiply':
-            dst[..., :3] *= (1 - aa + aa * c)
+        if mode in ('over', 'multiply'):
+            _native.composite(self.buf, fx.start, fy.start, _f32(aa), c, mode, False)
 
     # ---------------------------------------------------------- свет и фон
     def radial(self, x, y, r, col, alpha=1.0, mode='add', power=2.0, clip=None):

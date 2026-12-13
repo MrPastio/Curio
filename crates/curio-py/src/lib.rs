@@ -16,6 +16,7 @@ use curio::rng::Rng;
 mod conv;
 mod ink_py;
 mod leaf_py;
+mod paint_py;
 mod post_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
@@ -182,5 +183,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ink_py::register(m)?;
     leaf_py::register(m)?;
     post_py::register(m)?;
+    paint_py::register(m)?;
     Ok(())
 }

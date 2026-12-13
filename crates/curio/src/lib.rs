@@ -8,6 +8,7 @@ pub mod img;
 pub mod ink;
 pub mod leaf;
 pub mod np;
+pub mod paint;
 pub mod par;
 pub mod post;
 pub mod raster;

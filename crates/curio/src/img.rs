@@ -488,9 +488,31 @@ pub fn sample_linear(img: &[f32], w: usize, h: usize, x: f32, y: f32, border: Bo
 
 /// Производные Собеля 3×3 (`cv2.Sobel(…, CV_32F, 1, 0)` и `(0, 1)`), край — Reflect101.
 pub fn sobel(img: &[f32], w: usize, h: usize, border: Border) -> (Vec<f32>, Vec<f32>) {
-    let d = [-1f32, 0.0, 1.0];
-    let s = [1f32, 2.0, 1.0];
-    (filter_xy(img, w, h, &d, &s, border), filter_xy(img, w, h, &s, &d, border))
+    // Порядок сложений — как у OpenCV (SymmRowSmall/SymmColumnSmall для float): разность
+    // соседей и `(край + край) + 2·середина`, тогда результат совпадает до бита.
+    let xi: Vec<(usize, usize)> = (0..w).map(|x| (border.index(x as isize - 1, w), border.index(x as isize + 1, w))).collect();
+    // по строкам: d — разность [-1 0 1], s — сглаживание [1 2 1]
+    let mut d = vec![0f32; w * h];
+    let mut sm = vec![0f32; w * h];
+    par::chunks2_mut(&mut d, w.max(1), &mut sm, w.max(1), w * h * 4, |y, dr: &mut [f32], sr: &mut [f32]| {
+        let row = &img[y * w..(y + 1) * w];
+        for (x, &(l, r)) in xi.iter().enumerate() {
+            dr[x] = row[r] - row[l];
+            sr[x] = (row[l] + row[r]) + row[x] * 2.0;
+        }
+    });
+    let mut gx = vec![0f32; w * h];
+    let mut gy = vec![0f32; w * h];
+    par::chunks2_mut(&mut gx, w.max(1), &mut gy, w.max(1), w * h * 4, |y, ox: &mut [f32], oy: &mut [f32]| {
+        let (u, b) = (border.index(y as isize - 1, h), border.index(y as isize + 1, h));
+        let (du, dc, db) = (&d[u * w..(u + 1) * w], &d[y * w..(y + 1) * w], &d[b * w..(b + 1) * w]);
+        let (su, sb) = (&sm[u * w..(u + 1) * w], &sm[b * w..(b + 1) * w]);
+        for x in 0..w {
+            ox[x] = (du[x] + db[x]) + dc[x] * 2.0;
+            oy[x] = sb[x] - su[x];
+        }
+    });
+    (gx, gy)
 }
 
 /// Разделимый фильтр с произвольными (не обязательно симметричными) ядрами для одного канала.

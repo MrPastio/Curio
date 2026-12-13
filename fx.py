@@ -1,8 +1,8 @@
 """Атмосфера: снег, пар дыхания, звёзды, искры. Всё детерминировано от времени t."""
 import math
 import numpy as np
-import cv2
 
+from . import _native
 from .core import blur, tile_noise, clamp01, smooth
 
 
@@ -94,8 +94,7 @@ def breath(p, puffs, t, col=(0.82, 0.88, 1.0), seed=3, light=None, max_a=0.5, oc
             lx, ly = light
             L = math.hypot(lx, ly) + 1e-6
             B = blur(a, max(1.0, p.S(R) * 0.08))
-            gx = cv2.Sobel(B, cv2.CV_32F, 1, 0, ksize=3)
-            gy = cv2.Sobel(B, cv2.CV_32F, 0, 1, ksize=3)
+            gx, gy = _native.sobel(np.asarray(B, np.float32))
             facing = np.clip(-(gx * lx + gy * ly) / L * p.S(R) * 0.25, 0, 1)
             c = c * (0.7 + 0.5 * facing)[..., None]
         (fy, fx), (my, mx) = reg
