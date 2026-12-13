@@ -196,6 +196,7 @@ dependencies = [
 name = "curio-py"
 version = "2.0.0"
 dependencies = [
+ "cairo-rs",
  "curio",
  "numpy",
  "pyo3",
