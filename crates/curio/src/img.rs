@@ -90,6 +90,31 @@ pub fn gaussian_kernel(n: usize, sigma: f64) -> Vec<f32> {
     k
 }
 
+/// `acc += k · (lo + hi)` поэлементно (симметричная пара отсчётов ядра).
+#[inline(always)]
+fn axpy2_plain(acc: &mut [f32], k: f32, lo: &[f32], hi: &[f32]) {
+    for ((a, p), q) in acc.iter_mut().zip(lo).zip(hi) {
+        *a += k * (p + q);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn axpy2_avx2(acc: &mut [f32], k: f32, lo: &[f32], hi: &[f32]) {
+    axpy2_plain(acc, k, lo, hi)
+}
+
+/// То же с AVX2, если он есть: те же операции в том же порядке, только шире векторы.
+#[inline]
+fn axpy2(acc: &mut [f32], k: f32, lo: &[f32], hi: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 есть у процессора — проверено выше.
+        return unsafe { axpy2_avx2(acc, k, lo, hi) };
+    }
+    axpy2_plain(acc, k, lo, hi)
+}
+
 /// Свёртка симметричным ядром по строкам, потом по столбцам (как `sepFilter2D`).
 /// `img` — `h × w × c`; возвращает новую картинку того же размера.
 pub fn sep_filter(img: &[f32], w: usize, h: usize, c: usize, kx: &[f32], ky: &[f32], border: Border) -> Vec<f32> {
@@ -112,12 +137,7 @@ pub fn sep_filter(img: &[f32], w: usize, h: usize, c: usize, kx: &[f32], ky: &[f
                 *a = k0 * p;
             }
             for i in 1..=rx {
-                let k = kx[rx + i];
-                let lo = &pad[rx - i..rx - i + w];
-                let hi = &pad[rx + i..rx + i + w];
-                for ((a, p), q) in acc.iter_mut().zip(lo).zip(hi) {
-                    *a += k * (p + q);
-                }
+                axpy2(&mut acc, kx[rx + i], &pad[rx - i..rx - i + w], &pad[rx + i..rx + i + w]);
             }
             for (x, a) in acc.iter().enumerate() {
                 out[x * c + ch] = *a;
@@ -149,12 +169,7 @@ fn column_pass(tmp: &[f32], row: usize, h: usize, ky: &[f32], border: Border) ->
                 *d = k0 * s;
             }
             for i in 1..=ry {
-                let a = line(-(i as isize));
-                let b = line(i as isize);
-                let k = ky[ry + i];
-                for ((d, p), q) in d.iter_mut().zip(a).zip(b) {
-                    *d += k * (p + q);
-                }
+                axpy2(d, ky[ry + i], line(-(i as isize)), line(i as isize));
             }
         }
         dst
@@ -177,7 +192,117 @@ pub fn gaussian_blur(img: &[f32], w: usize, h: usize, c: usize, ksize: usize, si
         return img.to_vec();
     }
     let k = gaussian_kernel(n, sigma);
+    if n >= FFT_MIN_KSIZE && w > 1 && h > 1 {
+        return fft_blur(img, w, h, c, &k, border);
+    }
     sep_filter(img, w, h, c, &k, &k, border)
+}
+
+/// Ядро не короче этого сворачивается через БПФ: прямая свёртка стоит O(ядро) на пиксель.
+const FFT_MIN_KSIZE: usize = 129;
+
+/// Ближайший размер БПФ не меньше `m` из множителей 2, 3, 5.
+fn fft_size(m: usize) -> usize {
+    (m.max(1)..)
+        .find(|&n| {
+            let mut t = n;
+            for p in [2, 3, 5] {
+                while t % p == 0 {
+                    t /= p;
+                }
+            }
+            t == 1
+        })
+        .expect("размер БПФ")
+}
+
+/// Свёртка `n` строк длины `len` симметричным ядром `k` с краем `border` — через БПФ в double.
+/// Две строки идут одним комплексным сигналом (действительная и мнимая части): ядро
+/// действительное, поэтому они не смешиваются. Математика та же, что у прямой свёртки.
+fn fft_lines(src: &[f32], n: usize, len: usize, k: &[f32], border: Border) -> Vec<f32> {
+    use rustfft::FftPlanner;
+    use rustfft::num_complex::Complex;
+    let r = k.len() / 2;
+    let padded = len + 2 * r;
+    // Кольцевая свёртка длины ≥ padded не заворачивает нужные отсчёты x + 2r, x < len.
+    let size = fft_size(padded);
+    let mut planner = FftPlanner::<f64>::new();
+    let fwd = planner.plan_fft_forward(size);
+    let inv = planner.plan_fft_inverse(size);
+    let mut kf = vec![Complex::new(0.0f64, 0.0); size];
+    for (d, &v) in kf.iter_mut().zip(k) {
+        d.re = v as f64;
+    }
+    fwd.process(&mut kf);
+    let scale = 1.0 / size as f64;
+    kf.iter_mut().for_each(|v| *v *= scale);
+    let idx: Vec<usize> = (0..padded).map(|p| border.index(p as isize - r as isize, len)).collect();
+    let scratch_len = fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len());
+    let mut out = vec![0f32; n * len];
+    let work = n * size * 64;
+    par::chunks_mut(&mut out, 2 * len, work, |pair, dst| {
+        let a = &src[2 * pair * len..(2 * pair + 1) * len];
+        let b = (dst.len() == 2 * len).then(|| &src[(2 * pair + 1) * len..(2 * pair + 2) * len]);
+        let mut buf = vec![Complex::new(0.0f64, 0.0); size];
+        let mut scratch = vec![Complex::new(0.0f64, 0.0); scratch_len];
+        for (d, &i) in buf.iter_mut().zip(&idx) {
+            *d = Complex::new(a[i] as f64, b.map_or(0.0, |b| b[i] as f64));
+        }
+        fwd.process_with_scratch(&mut buf, &mut scratch);
+        for (v, k) in buf.iter_mut().zip(&kf) {
+            *v *= k;
+        }
+        inv.process_with_scratch(&mut buf, &mut scratch);
+        let (da, db) = dst.split_at_mut(len);
+        for x in 0..len {
+            let v = buf[x + 2 * r];
+            da[x] = v.re as f32;
+            if let Some(d) = db.get_mut(x) {
+                *d = v.im as f32;
+            }
+        }
+    });
+    out
+}
+
+/// Транспонировать матрицы `h × w`, лежащие подряд, в матрицы `w × h`.
+fn transpose(src: &[f32], h: usize, w: usize) -> Vec<f32> {
+    const B: usize = 32;
+    let mut out = vec![0f32; src.len()];
+    par::chunks_mut(&mut out, w * h, src.len(), |m, dst| {
+        let s = &src[m * w * h..(m + 1) * w * h];
+        for y0 in (0..h).step_by(B) {
+            for x0 in (0..w).step_by(B) {
+                for y in y0..(y0 + B).min(h) {
+                    for x in x0..(x0 + B).min(w) {
+                        dst[x * h + y] = s[y * w + x];
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Гаусс с длинным ядром через БПФ: строки, потом столбцы (через транспонирование).
+fn fft_blur(img: &[f32], w: usize, h: usize, c: usize, k: &[f32], border: Border) -> Vec<f32> {
+    // каналы — в отдельные плоскости: c·h строк длины w
+    let mut planes = vec![0f32; img.len()];
+    for (i, px) in img.chunks_exact(c).enumerate() {
+        for (ch, &v) in px.iter().enumerate() {
+            planes[ch * w * h + i] = v;
+        }
+    }
+    let rows = fft_lines(&planes, c * h, w, k, border);
+    let cols = fft_lines(&transpose(&rows, h, w), c * w, h, k, border);
+    let back = transpose(&cols, w, h);
+    let mut out = vec![0f32; img.len()];
+    for (i, px) in out.chunks_exact_mut(c).enumerate() {
+        for (ch, v) in px.iter_mut().enumerate() {
+            *v = back[ch * w * h + i];
+        }
+    }
+    out
 }
 
 /// `curio.core.blur`: ядро `int(3σ)·2+1`, край продолжается последним пикселем; σ ≤ 0,3 — без размытия.
