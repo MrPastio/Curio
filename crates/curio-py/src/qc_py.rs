@@ -29,6 +29,9 @@ fn options(thr: f64, cell: usize, scale: f64, rects: Option<Vec<(f64, f64, f64, 
 /// Кадр (uint8, uint16 или float, h × w[× c]) → яркость.
 fn luma_of(img: &Bound<'_, PyAny>) -> PyResult<Luma> {
     let dims = |s: &[usize]| -> PyResult<(usize, usize, usize)> {
+        if s.contains(&0) {
+            return Err(PyValueError::new_err("пустой кадр"));
+        }
         match s {
             [h, w] => Ok((*w, *h, 1)),
             [h, w, c] => Ok((*w, *h, *c)),

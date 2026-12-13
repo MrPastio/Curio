@@ -23,6 +23,8 @@ pub const CUT_COARSE: f64 = 0.04;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QcError {
+    #[error("неверные параметры проверки: {0}")]
+    Invalid(String),
     #[error("в источнике нет кадров")]
     Empty,
     #[error("кадр {0}×{1} не совпадает с первым {2}×{3}")]
@@ -48,35 +50,27 @@ pub struct Luma {
 impl Luma {
     /// Из пикселей `h × w × c` (c ≥ 1) uint8: среднее первых трёх каналов, как в NumPy.
     pub fn from_u8(px: &[u8], w: usize, h: usize, c: usize) -> Luma {
-        Luma::from_iter(w, h, c, px.iter().map(|&b| b as f32 / 255.0))
+        Luma::from_pixels(px, w, h, c, |b| b as f32 / 255.0)
     }
 
     /// Из uint16 (16-битный PNG).
     pub fn from_u16(px: &[u16], w: usize, h: usize, c: usize) -> Luma {
-        Luma::from_iter(w, h, c, px.iter().map(|&b| b as f32 / 65535.0))
+        Luma::from_pixels(px, w, h, c, |b| b as f32 / 65535.0)
     }
 
     /// Из float (уже 0..1).
     pub fn from_f32(px: &[f32], w: usize, h: usize, c: usize) -> Luma {
-        Luma::from_iter(w, h, c, px.iter().copied())
+        Luma::from_pixels(px, w, h, c, |b| b)
     }
 
-    fn from_iter(w: usize, h: usize, c: usize, it: impl Iterator<Item = f32>) -> Luma {
-        if c == 1 {
-            return Luma { w, h, v: it.collect() };
-        }
-        let k = c.min(3);
-        let all: Vec<f32> = it.collect();
-        let v = all
-            .chunks_exact(c)
-            .map(|p| {
-                let mut s = p[0];
-                for q in &p[1..k] {
-                    s += q;
-                }
-                s / k as f32
-            })
-            .collect();
+    fn from_pixels<T: Copy>(px: &[T], w: usize, h: usize, c: usize, norm: impl Fn(T) -> f32) -> Luma {
+        // Сразу пишем яркость, без промежуточного RGB-кадра во float32.
+        let v = px.chunks_exact(c).map(|p| match p {
+            [a] => norm(*a),
+            [a, b] => (norm(*a) + norm(*b)) / 2.0,
+            [a, b, d, ..] => (norm(*a) + norm(*b) + norm(*d)) / 3.0,
+            [] => unreachable!(),
+        }).collect();
         Luma { w, h, v }
     }
 
@@ -180,6 +174,11 @@ impl Ripple {
     pub fn push(&mut self, cur: Luma) -> Result<(), QcError> {
         let (w, h) = (cur.w, cur.h);
         if self.rep.is_none() {
+            for z in &self.zones {
+                if z.mask.len() != w * h || !z.mask.contains(&true) {
+                    return Err(QcError::Invalid(format!("зона {} не содержит пикселей кадра", z.name)));
+                }
+            }
             self.rep = Some(Report {
                 w,
                 h,
@@ -479,7 +478,7 @@ pub fn write_png(path: &Path, px: &[u8], w: usize, h: usize, c: usize, fast: boo
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(if fast { png::Compression::Fast } else { png::Compression::Balanced });
         let mut wr = enc.write_header().map_err(|e| QcError::Frame(path.display().to_string(), e.to_string()))?;
-        wr.write_image_data(&data).map_err(|e| QcError::Frame(path.display().to_string(), e.to_string()))?;
+        wr.write_image_data(&data).and_then(|_| wr.finish()).map_err(|e| QcError::Frame(path.display().to_string(), e.to_string()))?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -496,22 +495,22 @@ fn read_png(path: &Path) -> Result<Luma, QcError> {
     let (w, h) = (info.width as usize, info.height as usize);
     let c = info.color_type.samples();
     // порядок каналов как у cv2.imread (BGR)
-    let bgr = |v: &mut [u16]| {
+    fn bgr<T>(v: &mut [T], c: usize) {
         if c >= 3 {
             for p in v.chunks_exact_mut(c) {
                 p.swap(0, 2);
             }
         }
-    };
-    let mut v: Vec<u16> = match info.bit_depth {
-        png::BitDepth::Sixteen => buf[..info.buffer_size()].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect(),
-        _ => buf[..info.buffer_size()].iter().map(|&b| b as u16).collect(),
-    };
-    bgr(&mut v);
-    Ok(match info.bit_depth {
-        png::BitDepth::Sixteen => Luma::from_u16(&v, w, h, c),
-        _ => Luma::from_iter(w, h, c, v.iter().map(|&b| b as f32 / 255.0)),
-    })
+    }
+    let data = &mut buf[..info.buffer_size()];
+    if info.bit_depth == png::BitDepth::Sixteen {
+        let mut v: Vec<u16> = data.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect();
+        bgr(&mut v, c);
+        Ok(Luma::from_u16(&v, w, h, c))
+    } else {
+        bgr(data, c);
+        Ok(Luma::from_u8(data, w, h, c))
+    }
 }
 
 /// Читатель кадров PAM из `ffmpeg … -f image2pipe -c:v pam -`.
@@ -554,7 +553,7 @@ impl<R: BufRead> Pam<R> {
 /// Декодер ffmpeg: кадры PAM в трубу; `frames` — сколько кадров отдать (None — все).
 fn ffmpeg_frames(src: &Path, frames: Option<usize>) -> Result<(std::process::Child, Pam<BufReader<std::process::ChildStdout>>), QcError> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin", "-i"]).arg(src);
+    cmd.args(["-v", "error", "-xerror", "-nostdin", "-i"]).arg(src);
     if let Some(n) = frames {
         cmd.args(["-frames:v", &n.to_string()]);
     }
@@ -592,7 +591,10 @@ pub fn for_each_frame(src: &Path, start: f64, stop: Option<f64>, fps: f64, mut f
     let range = |rate: f64| ((start * rate).round_ties_even() as usize, stop.map(|s| (s * rate).round_ties_even() as usize));
     if src.is_dir() {
         let mut names: Vec<PathBuf> = std::fs::read_dir(src)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|p| !p.to_string_lossy().ends_with(".part.png"))
             .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXT.contains(&e.to_lowercase().as_str())))
             .collect();
         names.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
@@ -603,10 +605,12 @@ pub fn for_each_frame(src: &Path, start: f64, stop: Option<f64>, fps: f64, mut f
             let l = if is_png {
                 read_png(p)?
             } else {
-                let (mut child, mut pam) = ffmpeg_frames(p, Some(1))?;
-                let l = pam.next()?.ok_or_else(|| QcError::Frame(p.display().to_string(), "пусто".into()))?;
-                let _ = child.wait();
-                l
+                let mut frame = None;
+                decode(p, 0, Some(1), |l| {
+                    frame = Some(l);
+                    Ok(())
+                })?;
+                frame.ok_or_else(|| QcError::Frame(p.display().to_string(), "пусто".into()))?
             };
             f(l)?;
         }
@@ -617,6 +621,10 @@ pub fn for_each_frame(src: &Path, start: f64, stop: Option<f64>, fps: f64, mut f
     }
     let vfps = video_fps(src).unwrap_or(fps);
     let (i0, i1) = range(vfps);
+    decode(src, i0, i1, f)
+}
+
+fn decode(src: &Path, i0: usize, i1: Option<usize>, mut f: impl FnMut(Luma) -> Result<(), QcError>) -> Result<(), QcError> {
     let (mut child, mut pam) = ffmpeg_frames(src, i1)?;
     let mut i = 0usize;
     let res: Result<(), QcError> = (|| {
@@ -631,6 +639,7 @@ pub fn for_each_frame(src: &Path, start: f64, stop: Option<f64>, fps: f64, mut f
         }
         Ok(())
     })();
+    drop(pam);
     if res.is_err() {
         let _ = child.kill();
     }
@@ -675,8 +684,16 @@ impl Options {
 
     /// Подать кадр: масштаб и зоны (по первому кадру).
     pub fn push(&self, rp: &mut Ripple, l: Luma) -> Result<(), QcError> {
-        let l = l.scaled(self.scale);
+        if !self.scale.is_finite() || self.scale <= 0.0 || !(0.0..=1.0).contains(&self.thr) {
+            return Err(QcError::Invalid("нужны положительный масштаб и порог от 0 до 1".into()));
+        }
+        let l = if self.scale == 1.0 { l } else { l.scaled(self.scale) };
         if rp.size().is_none() {
+            if self.mask.as_ref().is_some_and(|(_, w, h)| *w == 0 || *h == 0)
+                || self.statics.iter().any(|&(a, b, c, d)| ![a, b, c, d].iter().all(|v| v.is_finite()))
+            {
+                return Err(QcError::Invalid("пустая маска или некорректные координаты".into()));
+            }
             rp.set_zones(self.zones(l.w, l.h));
         }
         rp.push(l)
@@ -696,6 +713,15 @@ mod tests {
 
     fn frame(w: usize, h: usize, f: impl Fn(usize, usize) -> f32) -> Luma {
         Luma { w, h, v: (0..w * h).map(|i| f(i % w, i / w)).collect() }
+    }
+
+    #[test]
+    fn luma_preserves_channel_order_and_depth() {
+        let rgb = [7u8, 39, 223, 0, 7, 39, 223, 255];
+        let expected = (7.0f32 / 255.0 + 39.0 / 255.0 + 223.0 / 255.0) / 3.0;
+        assert_eq!(Luma::from_u8(&rgb, 2, 1, 4).v, [expected; 2]);
+        assert_eq!(Luma::from_u16(&rgb.map(|x| u16::from(x) * 257), 2, 1, 4).v, [expected; 2]);
+        assert_eq!(Luma::from_f32(&[0.1, 0.2], 2, 1, 1).v, [0.1, 0.2]);
     }
 
     #[test]

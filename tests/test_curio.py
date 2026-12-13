@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import cv2
@@ -97,6 +98,42 @@ class Engrave(unittest.TestCase):
 
 
 class Ripple(unittest.TestCase):
+    def test_png_matches_arrays(self):
+        for dtype in (np.uint8, np.uint16):
+            with tempfile.TemporaryDirectory() as d:
+                rng = np.random.default_rng(42)
+                frames = rng.integers(0, np.iinfo(dtype).max, (3, 32, 48, 4), dtype=dtype)
+                for i, frame in enumerate(frames):
+                    self.assertTrue(cv2.imwrite(os.path.join(d, f'{i}.png'), frame))
+                with open(os.path.join(d, '3.part.png'), 'wb') as f:
+                    f.write(b'partial')
+                disk, memory = qc.ripple(d), qc.ripple(frames)
+                self.assertEqual(disk.stat(), memory.stat())
+                np.testing.assert_array_equal(disk.heat(), memory.heat())
+
+    def test_stream_range(self):
+        def frames():
+            buf = np.zeros((16, 16), np.uint8)
+            yield buf
+            buf.fill(255)
+            yield buf
+            self.fail('лишний кадр')
+        r = qc.ripple(frames(), stop=2 / 24, static=[(0, 0, 8, 8)])
+        self.assertEqual(r.stat()['static'][0]['worst'], 1.0)
+
+    def test_invalid_zones_and_frames(self):
+        a = np.zeros((16, 16), np.uint8)
+        for zone in ([(20, 20, 24, 24)], [(4, 4, 4, 6)], a, np.empty((0, 0))):
+            with self.assertRaises(ValueError):
+                qc.ripple([a, a], static=zone)
+        for shape in ((0, 16), (16, 16, 0)):
+            with self.assertRaises(ValueError):
+                qc.ripple([np.empty(shape)])
+        for scale in (0, -1, float('nan')):
+            with self.assertRaises(ValueError):
+                qc.ripple([a], scale=scale)
+
+
     @staticmethod
     def lines_img(shift=0.0, W=200, H=120):
         x = np.arange(W, dtype=np.float32)[None] + shift
@@ -166,7 +203,10 @@ class Render(unittest.TestCase):
         time.sleep(0.02)
         render.render(tiny, out, dur=0.5, encode=False, workers=2, quiet=True, key='v1')   # всё готово
         self.assertEqual(mt, {f: os.stat(os.path.join(fd, f)).st_mtime_ns for f in names})
-        render.render(tiny, out, dur=0.5, encode=False, workers=2, quiet=True, key='v2')   # новая версия
+        extra = os.path.join(fd, 'cover.png')
+        shutil.copyfile(os.path.join(fd, names[0]), extra)
+        render.render(tiny, out, dur=0.5, encode=False, workers=2, quiet=True, key='v2')
+        self.assertTrue(os.path.isfile(extra))   # новая версия
         self.assertNotEqual(mt, {f: os.stat(os.path.join(fd, f)).st_mtime_ns for f in names})
 
     def test_old_shot_object(self):
@@ -193,6 +233,14 @@ class Render(unittest.TestCase):
         k = render.code_key(tiny)
         self.assertEqual(k, render.code_key(tiny))
         self.assertEqual(len(k), 16)
+
+    def test_figure_invalidates_cache(self):
+        os.mkdir(os.path.join(self.d, 'figure'))
+        with patch.object(render, '_HERE', self.d):
+            before = render.code_key(len)
+            with open(os.path.join(self.d, 'figure', 'hand.py'), 'w') as f:
+                f.write('size = 2')
+            self.assertNotEqual(before, render.code_key(len))
 
 
 def _wav(path, dur, dbfs, seed):
@@ -231,6 +279,14 @@ class Film(unittest.TestCase):
             _wav(wav, dur, dbfs, len(name))
         return render.render(fr, os.path.join(self.d, name + '.mp4'), dur=dur, audio=wav, workers=2, quiet=True,
                              key=name)
+
+    def test_resume_shorter(self):
+        for name, db in [('silent', None), ('sound', -20)]:
+            self.scene(name, 0.5, db)
+            path = self.scene(name, 0.25, db)
+            self.assertEqual(qc.ripple(path).stat()['frames'], 6)
+            self.assertAlmostEqual(film.probe(path)['dur'], 0.25, delta=0.05)
+            self.assertTrue(os.path.exists(os.path.join(self.d, '.' + name, '00011.png')))
 
     def test_assemble(self):
         a = self.scene('тихая', 3.0, -34)

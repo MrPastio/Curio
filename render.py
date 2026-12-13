@@ -114,7 +114,9 @@ def pick_workers(per_frame, want=None, budget=None):
 def code_key(fn):
     """Хэш кода сцены: все .py пакета, где лежит функция кадра (film.city.scene → film/), и сам curio.
     Поменялся код (в том числе собранный curio._native) — кадры считаются заново."""
-    files = {os.path.join(_HERE, f) for f in os.listdir(_HERE) if f.endswith('.py') or f.startswith('_native')}
+    files = {os.path.realpath(_native.__file__)}
+    for directory in (_HERE, os.path.join(_HERE, 'figure')):
+        files.update(os.path.join(directory, f) for f in os.listdir(directory) if f.endswith('.py'))
     obj = fn.__self__ if inspect.ismethod(fn) else fn
     modname = getattr(obj, '__module__', None) or type(obj).__module__
     mod = sys.modules.get(modname)
@@ -170,6 +172,8 @@ def render(shot, name, fps=24, res=1.0, workers=None, t0=0.0, t1=None, encode=Tr
             raise ValueError('render: неизвестна длина — задай dur= или t1=')
     os.makedirs(d, exist_ok=True)
     n = int(round((t1 - t0) * fps))
+    if fps <= 0 or n < 1:
+        raise ValueError('render: нужны положительная частота и хотя бы один кадр')
     log = (lambda *a: None) if quiet else (lambda *a: print(*a, flush=True))
     title = os.path.basename(mp4)
 
@@ -184,7 +188,10 @@ def render(shot, name, fps=24, res=1.0, workers=None, t0=0.0, t1=None, encode=Tr
         except (OSError, ValueError):
             pass
     for f in os.listdir(d):
-        if f.endswith('.part.png') or (f.endswith('.png') and not same):
+        stem = f.removesuffix('.part.png') if f.endswith('.part.png') else f.removesuffix('.png')
+        if stem == f or len(stem) < 5 or not stem.isascii() or not stem.isdigit():
+            continue
+        if f.endswith('.part.png') or not same:
             os.remove(os.path.join(d, f))
     with open(mpath, 'w') as f:
         json.dump(man, f)
@@ -217,7 +224,7 @@ def render(shot, name, fps=24, res=1.0, workers=None, t0=0.0, t1=None, encode=Tr
         el = time.time() - st
         log(f'{title}: {len(todo)} кадров за {el:.0f} с ({el / len(todo) * nw:.2f} с/кадр на процесс)')
     if encode:
-        return encode_mp4(d, mp4, fps, crf, _audio_file(audio, d), t0)
+        return encode_mp4(d, mp4, fps, crf, _audio_file(audio, d), t0, frames=n)
     return d
 
 
@@ -234,11 +241,15 @@ def _audio_file(audio, d):
     return tr.write(os.path.join(d, 'audio.wav'))
 
 
-def encode_mp4(d, path, fps=24, crf=16, audio=None, audio_from=0.0):
+def encode_mp4(d, path, fps=24, crf=16, audio=None, audio_from=0.0, *, frames=None):
     """Склеить кадры 00000.png… в mp4 (H.264, yuv420p, faststart), со звуком, если задан (wav с audio_from
     секунды; длина звука подгоняется под картинку: тишина в конце или обрезка)."""
     tmp = os.path.splitext(path)[0] + '.part.mp4'
-    cmd = ['ffmpeg', '-v', 'error', '-y', '-framerate', str(fps), '-i', os.path.join(d, '%05d.png')]
+    cmd = ['ffmpeg', '-v', 'error', '-y', '-xerror', '-framerate', str(fps)]
+    # При сокращении сцены в кэше могут оставаться кадры длинной версии.
+    if frames is not None:
+        cmd += ['-t', f'{frames / fps:.9f}']
+    cmd += ['-i', os.path.join(d, '%05d.png')]
     if audio:
         if audio_from:
             cmd += ['-ss', f'{audio_from:.6f}']

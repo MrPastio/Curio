@@ -29,7 +29,7 @@ struct QcArgs {
     #[arg(long)]
     heat: Option<PathBuf>,
     /// Рамки, которые обязаны стоять: x0,y0,x1,y1 (пиксели кадра).
-    #[arg(long, num_args = 0..)]
+    #[arg(long, num_args = 1..)]
     r#static: Vec<String>,
     /// С какой секунды.
     #[arg(long = "from", default_value_t = 0.0)]
@@ -63,11 +63,19 @@ fn run_qc(a: QcArgs) -> Result<ExitCode> {
     let mut o = qc::Options::new();
     o.thr = a.thr / 255.0;
     o.statics = a.r#static.iter().map(|s| rect(s)).collect::<Result<_>>()?;
+    if let Some(m) = a.max_static
+        && (o.statics.is_empty() || !(0.0..=1.0).contains(&m))
+    {
+        bail!("для --max-static нужны --static и предел от 0 до 1");
+    }
     o.start = a.start;
     o.stop = a.stop;
     o.fps = a.fps;
     o.scale = a.scale;
     let r = qc::ripple_path(&a.src, &o)?;
+    if a.max_static.is_some() && r.n < 2 {
+        bail!("для --max-static нужны хотя бы два кадра");
+    }
     println!("{}", r.summary());
     if let Some(p) = &a.heat {
         qc::write_png(p, &r.heat(None), r.w, r.h, 3, false)?;

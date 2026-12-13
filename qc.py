@@ -22,6 +22,7 @@
 Считает ядро curio._native; видео декодирует ffmpeg. Та же проверка — команда `curio qc`.
 """
 import argparse
+from itertools import islice
 import os
 import sys
 
@@ -60,9 +61,8 @@ def ripple(src, *, thr=THR, static=None, start=0.0, stop=None, fps=24.0, scale=1
     if isinstance(src, (str, os.PathLike)):
         return _native.qc_ripple_path(os.fspath(src), thr, cell, scale, rects, mask, start, stop, fps)
     acc = _native.QcRipple(thr, cell, scale, rects, mask)
-    seq = list(src)
     i0, i1 = int(round(start * fps)), None if stop is None else int(round(stop * fps))
-    for img in seq[i0:i1]:
+    for img in islice(src, i0, i1):
         acc.push(img)
     return acc.finish()
 
@@ -71,7 +71,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m curio.qc', description='Проверка ролика на рябь.')
     ap.add_argument('src', help='видео, папка с кадрами')
     ap.add_argument('--heat', help='куда сохранить карту (PNG)')
-    ap.add_argument('--static', nargs='*', default=None, help='рамки, которые обязаны стоять: x0,y0,x1,y1')
+    ap.add_argument('--static', nargs='+', default=None, help='рамки, которые обязаны стоять: x0,y0,x1,y1')
     ap.add_argument('--from', dest='start', type=float, default=0.0, help='с какой секунды')
     ap.add_argument('--to', dest='stop', type=float, default=None, help='по какую секунду')
     ap.add_argument('--fps', type=float, default=24.0, help='частота для папки кадров')
@@ -80,8 +80,15 @@ def main(argv=None):
     ap.add_argument('--max-static', type=float, default=None,
                     help='провал (код 1), если в зоне static меняется больше этой доли пикселей')
     a = ap.parse_args(argv)
-    static = [tuple(float(v) for v in s.split(',')) for s in a.static] if a.static else None
-    r = ripple(a.src, thr=a.thr / 255, static=static, start=a.start, stop=a.stop, fps=a.fps, scale=a.scale)
+    if a.max_static is not None and (not a.static or not 0 <= a.max_static <= 1):
+        ap.error('для --max-static нужны --static и предел от 0 до 1')
+    try:
+        static = [tuple(float(v) for v in s.split(',')) for s in a.static] if a.static else None
+        r = ripple(a.src, thr=a.thr / 255, static=static, start=a.start, stop=a.stop, fps=a.fps, scale=a.scale)
+    except (ValueError, TypeError, OSError) as exc:
+        ap.error(str(exc))
+    if a.max_static is not None and r.n < 2:
+        ap.error('для --max-static нужны хотя бы два кадра')
     print(r.summary())
     if a.heat:
         print('карта:', r.save_heat(a.heat))
