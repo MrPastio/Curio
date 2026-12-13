@@ -14,6 +14,7 @@ use curio::raster;
 use curio::rng::Rng;
 
 mod conv;
+mod ink_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
 fn border_of(name: &str) -> PyResult<Border> {
@@ -52,6 +53,24 @@ fn blur<'py>(py: Python<'py>, img: &Bound<'py, PyAny>, sigma: f64) -> PyResult<B
     let a = F32Arr::read(img)?;
     let (w, h, c) = a.whc()?;
     let out = py.detach(|| img::blur(&a.data, w, h, c, sigma));
+    out_like(py, &a, out)
+}
+
+/// `cv2.resize` для float-картинки: interp — "cubic", "area" или "linear".
+#[pyfunction]
+#[pyo3(signature = (img, dw, dh, interp="linear"))]
+fn resize<'py>(py: Python<'py>, img: &Bound<'py, PyAny>, dw: usize, dh: usize, interp: &str) -> PyResult<Bound<'py, PyAny>> {
+    let mut a = F32Arr::read(img)?;
+    let (w, h, c) = a.whc()?;
+    let out = py.detach(|| match interp {
+        "cubic" => Ok(img::resize_cubic(&a.data, w, h, c, dw, dh)),
+        "area" => Ok(img::resize_area(&a.data, w, h, c, dw, dh)),
+        "linear" => Ok(img::resize_linear(&a.data, w, h, c, dw, dh)),
+        _ => Err(()),
+    })
+    .map_err(|_| PyValueError::new_err(format!("неизвестная интерполяция {interp}")))?;
+    a.shape[0] = dh;
+    a.shape[1] = dw;
     out_like(py, &a, out)
 }
 
@@ -155,7 +174,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gaussian_blur, m)?)?;
     m.add_function(wrap_pyfunction!(blur, m)?)?;
     m.add_function(wrap_pyfunction!(rasterize, m)?)?;
+    m.add_function(wrap_pyfunction!(resize, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_valid, m)?)?;
     m.add_class::<PyRng>()?;
+    ink_py::register(m)?;
     Ok(())
 }

@@ -95,7 +95,6 @@ pub fn gaussian_kernel(n: usize, sigma: f64) -> Vec<f32> {
 pub fn sep_filter(img: &[f32], w: usize, h: usize, c: usize, kx: &[f32], ky: &[f32], border: Border) -> Vec<f32> {
     assert_eq!(img.len(), w * h * c, "размер картинки не совпадает с w × h × c");
     let rx = kx.len() / 2;
-    let ry = ky.len() / 2;
     let row = w * c;
     // по строкам: канал за каналом, внутренний цикл по x — векторизуется
     let mut tmp = vec![0f32; img.len()];
@@ -125,26 +124,49 @@ pub fn sep_filter(img: &[f32], w: usize, h: usize, c: usize, kx: &[f32], ky: &[f
             }
         }
     });
-    // по столбцам: каждая выходная строка — сумма строк с весами, векторизуется по x
-    let mut out = vec![0f32; img.len()];
-    par::chunks_mut(&mut out, row.max(1), img.len() * (ry + 1), |y, dst| {
-        let line = |dy: isize| -> &[f32] {
-            let sy = border.index(y as isize + dy, h);
-            &tmp[sy * row..(sy + 1) * row]
-        };
-        let k0 = ky[ry];
-        for (d, s) in dst.iter_mut().zip(line(0)) {
-            *d = k0 * s;
-        }
-        for i in 1..=ry {
-            let a = line(-(i as isize));
-            let b = line(i as isize);
-            let k = ky[ry + i];
-            for ((d, p), q) in dst.iter_mut().zip(a).zip(b) {
-                *d += k * (p + q);
+    column_pass(&tmp, row, h, ky, border)
+}
+
+/// Проход по столбцам. Картинка режется на вертикальные полосы по `TILE` чисел: окно строк
+/// одной полосы помещается в кэш процессора, поэтому длинное ядро не гоняет всю картинку
+/// через память на каждую выходную строку. Арифметика та же, что у построчной свёртки.
+fn column_pass(tmp: &[f32], row: usize, h: usize, ky: &[f32], border: Border) -> Vec<f32> {
+    const TILE: usize = 256;
+    let ry = ky.len() / 2;
+    let tiles = row.div_ceil(TILE).max(1);
+    let parts = par::map(tiles, tmp.len() * (ry + 1), |t| {
+        let x0 = t * TILE;
+        let tw = TILE.min(row - x0);
+        let mut dst = vec![0f32; tw * h];
+        for y in 0..h {
+            let line = |dy: isize| -> &[f32] {
+                let sy = border.index(y as isize + dy, h);
+                &tmp[sy * row + x0..sy * row + x0 + tw]
+            };
+            let d = &mut dst[y * tw..(y + 1) * tw];
+            let k0 = ky[ry];
+            for (d, s) in d.iter_mut().zip(line(0)) {
+                *d = k0 * s;
+            }
+            for i in 1..=ry {
+                let a = line(-(i as isize));
+                let b = line(i as isize);
+                let k = ky[ry + i];
+                for ((d, p), q) in d.iter_mut().zip(a).zip(b) {
+                    *d += k * (p + q);
+                }
             }
         }
+        dst
     });
+    let mut out = vec![0f32; tmp.len()];
+    for (t, part) in parts.iter().enumerate() {
+        let x0 = t * TILE;
+        let tw = TILE.min(row - x0);
+        for y in 0..h {
+            out[y * row + x0..y * row + x0 + tw].copy_from_slice(&part[y * tw..(y + 1) * tw]);
+        }
+    }
     out
 }
 
@@ -165,6 +187,178 @@ pub fn blur(img: &[f32], w: usize, h: usize, c: usize, sigma: f64) -> Vec<f32> {
     }
     let k = (sigma * 3.0) as usize * 2 + 1;
     gaussian_blur(img, w, h, c, k, sigma, Border::Replicate)
+}
+
+/// Бикубические веса OpenCV (`interpolateCubic`, A = −0.75) в float.
+#[inline]
+fn cubic_coeffs(x: f32) -> [f32; 4] {
+    const A: f32 = -0.75;
+    let c0 = ((A * (x + 1.0) - 5.0 * A) * (x + 1.0) + 8.0 * A) * (x + 1.0) - 4.0 * A;
+    let c1 = ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+    let c2 = ((A + 2.0) * (1.0 - x) - (A + 3.0)) * (1.0 - x) * (1.0 - x) + 1.0;
+    [c0, c1, c2, 1.0 - c0 - c1 - c2]
+}
+
+/// Таблица отсчётов для одной оси: (первый индекс, веса) — как в `cv::resize` для INTER_CUBIC.
+fn cubic_tab(src: usize, dst: usize) -> Vec<(isize, [f32; 4])> {
+    let inv = dst as f64 / src as f64;
+    let scale = 1.0 / inv;
+    (0..dst)
+        .map(|d| {
+            let f = ((d as f64 + 0.5) * scale - 0.5) as f32;
+            let s = f.floor();
+            (s as isize - 1, cubic_coeffs(f - s))
+        })
+        .collect()
+}
+
+/// `cv2.resize(img, (dw, dh), interpolation=INTER_CUBIC)` для float-картинки `h × w × c`.
+pub fn resize_cubic(img: &[f32], w: usize, h: usize, c: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let xt = cubic_tab(w, dw);
+    let yt = cubic_tab(h, dh);
+    // по горизонтали — каждую строку источника
+    let mut hor = vec![0f32; h * dw * c];
+    par::chunks_mut(&mut hor, (dw * c).max(1), h * dw * c * 4, |y, out| {
+        let s = &img[y * w * c..(y + 1) * w * c];
+        for (dx, (x0, a)) in xt.iter().enumerate() {
+            for ch in 0..c {
+                let at = |k: isize| s[(x0 + k).clamp(0, w as isize - 1) as usize * c + ch];
+                out[dx * c + ch] = at(0) * a[0] + at(1) * a[1] + at(2) * a[2] + at(3) * a[3];
+            }
+        }
+    });
+    let row = dw * c;
+    let mut out = vec![0f32; dh * row];
+    par::chunks_mut(&mut out, row.max(1), dh * row * 4, |dy, d| {
+        let (y0, b) = yt[dy];
+        let r = |k: isize| {
+            let sy = (y0 + k).clamp(0, h as isize - 1) as usize;
+            &hor[sy * row..(sy + 1) * row]
+        };
+        let (s0, s1, s2, s3) = (r(0), r(1), r(2), r(3));
+        for x in 0..row {
+            d[x] = b[0] * s0[x] + b[1] * s1[x] + b[2] * s2[x] + b[3] * s3[x];
+        }
+    });
+    out
+}
+
+/// Таблица `computeResizeAreaTab`: (куда, откуда, вес).
+fn area_tab(src: usize, dst: usize) -> Vec<(usize, usize, f32)> {
+    let scale = src as f64 / dst as f64;
+    let mut tab = Vec::new();
+    for d in 0..dst {
+        let f1 = d as f64 * scale;
+        let f2 = f1 + scale;
+        let cell = scale.min(src as f64 - f1);
+        let mut s2 = (f2.floor() as isize).min(src as isize - 1);
+        let s1 = (f1.ceil() as isize).min(s2);
+        if s1 as f64 - f1 > 1e-3 {
+            tab.push((d, (s1 - 1) as usize, ((s1 as f64 - f1) / cell) as f32));
+        }
+        for s in s1..s2 {
+            tab.push((d, s as usize, (1.0 / cell) as f32));
+        }
+        if f2 - s2 as f64 > 1e-3 {
+            tab.push((d, s2 as usize, ((f2 - s2 as f64).min(1.0).min(cell) / cell) as f32));
+        }
+        s2 = s2.max(0);
+        let _ = s2;
+    }
+    tab
+}
+
+/// `cv2.resize(img, (dw, dh), interpolation=INTER_AREA)` при уменьшении (среднее по площади).
+pub fn resize_area(img: &[f32], w: usize, h: usize, c: usize, dw: usize, dh: usize) -> Vec<f32> {
+    if dw >= w && dh >= h {
+        return resize_linear(img, w, h, c, dw, dh);
+    }
+    let xt = area_tab(w, dw);
+    let yt = area_tab(h, dh);
+    let row = dw * c;
+    // строки назначения независимы: каждой — свои строки источника
+    let mut by_dst: Vec<Vec<(usize, f32)>> = vec![Vec::new(); dh];
+    for &(d, s, a) in &yt {
+        by_dst[d].push((s, a));
+    }
+    let mut out = vec![0f32; dh * row];
+    par::chunks_mut(&mut out, row.max(1), w * h * c, |dy, d| {
+        let mut buf = vec![0f32; row];
+        for (j, &(sy, beta)) in by_dst[dy].iter().enumerate() {
+            buf.iter_mut().for_each(|v| *v = 0.0);
+            let s = &img[sy * w * c..(sy + 1) * w * c];
+            for &(dx, sx, a) in &xt {
+                for ch in 0..c {
+                    buf[dx * c + ch] += s[sx * c + ch] * a;
+                }
+            }
+            if j == 0 {
+                for (o, b) in d.iter_mut().zip(&buf) {
+                    *o = beta * b;
+                }
+            } else {
+                for (o, b) in d.iter_mut().zip(&buf) {
+                    *o += beta * b;
+                }
+            }
+        }
+    });
+    out
+}
+
+/// `cv2.resize(…, INTER_LINEAR)` для float-картинки.
+pub fn resize_linear(img: &[f32], w: usize, h: usize, c: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let tab = |src: usize, dst: usize| -> Vec<(usize, usize, f32)> {
+        let scale = 1.0 / (dst as f64 / src as f64);
+        (0..dst)
+            .map(|d| {
+                let f = ((d as f64 + 0.5) * scale - 0.5) as f32;
+                let mut s = f.floor() as isize;
+                let mut a = f - s as f32;
+                if s < 0 {
+                    s = 0;
+                    a = 0.0;
+                }
+                if s >= src as isize - 1 {
+                    s = src as isize - 1;
+                    a = 0.0;
+                }
+                let s1 = ((s + 1) as usize).min(src - 1);
+                (s as usize, s1, a)
+            })
+            .collect()
+    };
+    let xt = tab(w, dw);
+    let yt = tab(h, dh);
+    let row = dw * c;
+    let mut out = vec![0f32; dh * row];
+    par::chunks_mut(&mut out, row.max(1), dh * row * 4, |dy, d| {
+        let (y0, y1, b) = yt[dy];
+        let r0 = &img[y0 * w * c..(y0 + 1) * w * c];
+        let r1 = &img[y1 * w * c..(y1 + 1) * w * c];
+        for (dx, &(x0, x1, a)) in xt.iter().enumerate() {
+            for ch in 0..c {
+                let top = r0[x0 * c + ch] * (1.0 - a) + r0[x1 * c + ch] * a;
+                let bot = r1[x0 * c + ch] * (1.0 - a) + r1[x1 * c + ch] * a;
+                d[dx * c + ch] = top * (1.0 - b) + bot * b;
+            }
+        }
+    });
+    out
+}
+
+/// Билинейная выборка картинки `h × w` в точке (x, y) с краем `border` (`cv2.remap`, INTER_LINEAR).
+#[inline]
+pub fn sample_linear(img: &[f32], w: usize, h: usize, x: f32, y: f32, border: Border) -> f32 {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let ax = x - x0;
+    let ay = y - y0;
+    let (xi, yi) = (x0 as isize, y0 as isize);
+    let px = |xx: isize, yy: isize| img[border.index(yy, h) * w + border.index(xx, w)];
+    let top = px(xi, yi) * (1.0 - ax) + px(xi + 1, yi) * ax;
+    let bot = px(xi, yi + 1) * (1.0 - ax) + px(xi + 1, yi + 1) * ax;
+    top * (1.0 - ay) + bot * ay
 }
 
 /// Производные Собеля 3×3 (`cv2.Sobel(…, CV_32F, 1, 0)` и `(0, 1)`), край — Reflect101.

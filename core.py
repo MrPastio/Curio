@@ -1,11 +1,10 @@
-"""Ядро движка «кино»: кривые, шум, время, смешивание слоёв.
+"""Ядро Curio: время, кривые, шум, смешивание слоёв.
 
 Слой — массив float32 (H, W, 4), цвет предумножен на альфу, значения 0..1.
+Кривые, шум и размытие считает curio._native (Rust); простые формулы времени — здесь.
 """
 import math
 import numpy as np
-import cv2
-
 from . import _native
 
 
@@ -70,43 +69,18 @@ def wobble(t, seed=0, freq=0.5, octaves=3):
 
 # ---------------------------------------------------------------- кривые
 def catmull(pts, closed=False, per=10):
-    p = np.asarray(pts, np.float64)
-    if len(p) < 3:
-        return p if len(p) < 2 else np.linspace(p[0], p[-1], per)
-    if closed:
-        p = np.vstack([p[-1], p, p[0], p[1]])
-    else:
-        p = np.vstack([2 * p[0] - p[1], p, 2 * p[-1] - p[-2]])
-    out = []
-    for i in range(1, len(p) - 2):
-        p0, p1, p2, p3 = p[i - 1], p[i], p[i + 1], p[i + 2]
-        seg = np.linalg.norm(p2 - p1)
-        m = max(3, int(per * max(0.5, min(4.0, seg / 25.0))))
-        t = np.linspace(0, 1, m, endpoint=False)[:, None]
-        q = 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t
-                   + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t)
-        out.append(q)
-    if not closed:
-        out.append(p[-2][None])
-    return np.vstack(out)
+    """Сплайн Катмулла — Рома через точки (n, 2); per — отсчётов на 25 единиц длины."""
+    return _native.catmull(pts, closed, per)
 
 
 def resample(pts, step=2.0):
-    p = np.asarray(pts, np.float64)
-    if len(p) < 2:
-        return p
-    d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
-    if d[-1] < 1e-9:
-        return p[:1]
-    n = max(2, int(d[-1] / step) + 1)
-    s = np.linspace(0, d[-1], n)
-    return np.c_[np.interp(s, d, p[:, 0]), np.interp(s, d, p[:, 1])]
+    """Равномерные отсчёты вдоль ломаной с шагом step."""
+    return _native.resample(pts, step)
 
 
 def normals(p):
-    d = np.gradient(p, axis=0)
-    d /= np.linalg.norm(d, axis=1, keepdims=True) + 1e-9
-    return np.c_[-d[:, 1], d[:, 0]]
+    """Единичные нормали к ломаной."""
+    return _native.normals(p)
 
 
 def ellipse(cx, cy, rx, ry, n=24, rot=0.0, a0=0.0, a1=2 * math.pi):
@@ -146,25 +120,11 @@ _FBM = {}
 
 
 def fbm(h, w, scale=60.0, octaves=5, seed=0, cache=True):
-    """Фрактальный шум 0..1, scale — размер крупной детали в пикселях."""
+    """Фрактальный шум 0..1 (float32 h×w), scale — размер крупной детали в пикселях."""
     key = (h, w, round(scale, 2), octaves, seed)
     if cache and key in _FBM:
         return _FBM[key]
-    rs = np.random.default_rng(seed)
-    acc = np.zeros((h, w), np.float32)
-    tot, amp, sc = 0.0, 1.0, scale
-    for _ in range(octaves):
-        gh, gw = max(2, int(h / sc) + 3), max(2, int(w / sc) + 3)
-        g = rs.random((gh, gw), dtype=np.float32)
-        up = cv2.resize(g, (int(gw * sc), int(gh * sc)), interpolation=cv2.INTER_CUBIC)
-        oy, ox = rs.integers(0, max(1, up.shape[0] - h)), rs.integers(0, max(1, up.shape[1] - w))
-        acc += amp * up[oy:oy + h, ox:ox + w]
-        tot += amp
-        amp *= 0.55
-        sc = max(1.0, sc / 2.1)
-    acc /= tot
-    lo, hi = np.percentile(acc, 1), np.percentile(acc, 99)
-    acc = np.clip((acc - lo) / max(1e-6, hi - lo), 0, 1)
+    acc = _native.fbm(h, w, float(scale), octaves, int(seed))
     if cache and len(_FBM) < 64:
         _FBM[key] = acc
     return acc

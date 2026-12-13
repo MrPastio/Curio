@@ -84,3 +84,29 @@ pub fn read_i64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     let a = np.call_method1("ascontiguousarray", (obj, "int64"))?;
     read_i64(&a)
 }
+
+/// Точки `(n, 2)` из любого объекта, похожего на массив.
+pub fn read_pts(obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
+    let v = read_f64(obj)?;
+    if v.len() % 2 != 0 {
+        return Err(PyValueError::new_err("нужны точки формы (n, 2)"));
+    }
+    Ok(v.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+}
+
+/// Точки `(n, 2)` → массив NumPy float64.
+pub fn pts_out<'py>(py: Python<'py>, p: Vec<[f64; 2]>) -> Bound<'py, PyAny> {
+    let n = p.len();
+    let flat: Vec<f64> = p.into_iter().flatten().collect();
+    ArrayD::from_shape_vec(IxDyn(&[n, 2]), flat).expect("форма").into_pyarray(py).into_any()
+}
+
+/// Плоскость `h × w` float32 → массив NumPy.
+pub fn plane_out<'py>(py: Python<'py>, h: usize, w: usize, v: Vec<f32>) -> Bound<'py, PyAny> {
+    ArrayD::from_shape_vec(IxDyn(&[h, w]), v).expect("форма").into_pyarray(py).into_any()
+}
+
+/// Зерно генератора: неотрицательное целое (как в NumPy).
+pub fn seed_of(seed: i64) -> PyResult<u64> {
+    u64::try_from(seed).map_err(|_| PyValueError::new_err("зерно должно быть неотрицательным"))
+}
