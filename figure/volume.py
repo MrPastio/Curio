@@ -14,6 +14,7 @@ from math import pi
 
 import numpy as np
 
+from .. import _native
 from .geom import ortho_part, unit, v3
 
 N_SAMPLES = 28
@@ -252,11 +253,6 @@ class ChainProj:
     facing: np.ndarray  # (S, N) bool — нормаль к камере
 
 
-def _cr(p0, p1, p2, p3, t):
-    t2, t3 = t * t, t * t * t
-    return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
-
-
 def align(chain):
     """Знаки осей сечений по порядку цепочки. Эллипс симметричен, поэтому ось может прыгнуть на
     противоположную; тогда точки одного угла у соседних сечений лежат по разные стороны, и
@@ -284,68 +280,18 @@ def densify(chain, per=3):
     n = len(chain)
     if n < 2 or per < 2:
         return chain
-    if is_free(chain):
-        return _densify_free(chain, per)
-    us, vs = [s.u for s in chain], [s.v for s in chain]
-    cs = [s.c for s in chain]
-    out = []
-    for i in range(n - 1):
-        a, b, c, d = max(0, i - 1), i, i + 1, min(n - 1, i + 2)
-        out.append(chain[i])
-        for j in range(1, per):
-            t = j / per
-            out.append(Section(_cr(cs[a], cs[b], cs[c], cs[d], t), _cr(us[a], us[b], us[c], us[d], t),
-                               _cr(vs[a], vs[b], vs[c], vs[d], t)))
-    out.append(chain[-1])
-    return out
-
-
-def _densify_free(chain, per):
-    Ps = [s.points() for s in chain]
-    n = len(chain)
-    out = []
-    for i in range(n - 1):
-        a, b, c, d = max(0, i - 1), i, i + 1, min(n - 1, i + 2)
-        out.append(chain[i])
-        for j in range(1, per):
-            out.append(FreeSection(_cr(Ps[a], Ps[b], Ps[c], Ps[d], j / per)))
-    out.append(chain[-1])
-    return out
+    free = is_free(chain)
+    controls = [s.points() for s in chain] if free else [(s.c, s.u, s.v) for s in chain]
+    samples = _native.densify(np.asarray(controls, float), per)
+    # Исходные сечения сохраняем, включая их тип и параметры.
+    return [chain[i // per] if i % per == 0 else (FreeSection(row) if free else Section(*row))
+            for i, row in enumerate(samples)]
 
 
 def mesh_normals(P):
     """Нормали сетки (S, N, 3) замкнутых колец: поперёк — по соседям на кольце, вдоль — по соседним
     кольцам; наружу — по направлению обхода каждого кольца (вогнутая складка не переворачивает)."""
-    S, N, _ = P.shape
-    ta = np.roll(P, -1, axis=1) - np.roll(P, 1, axis=1)
-    if S > 1:
-        tl = np.empty_like(P)
-        tl[1:-1] = P[2:] - P[:-2]
-        tl[0] = P[1] - P[0]
-        tl[-1] = P[-1] - P[-2]
-    else:
-        tl = np.zeros_like(P)
-    C = P.mean(axis=1, keepdims=True)
-    if S > 1:
-        ax = np.empty((S, 3))
-        ax[1:-1] = C[2:, 0] - C[:-2, 0]
-        ax[0] = C[1, 0] - C[0, 0]
-        ax[-1] = C[-1, 0] - C[-2, 0]
-    else:
-        ax = np.tile([0.0, 0.0, 1.0], (S, 1))
-    axn = ax / np.maximum(np.linalg.norm(ax, axis=1, keepdims=True), 1e-9)
-    # Вдоль: если соседние кольца слиплись (кончик купола), берём ось цепочки.
-    tln = np.linalg.norm(tl, axis=2, keepdims=True)
-    tl = np.where(tln > 1e-6, tl, axn[:, None, :])
-    n = np.cross(ta, tl)
-    rel = P - C
-    wind = np.einsum("sk,sk->s", np.cross(rel, np.roll(rel, -1, axis=1)).sum(axis=1), axn)
-    n = n * np.where(wind < 0, -1.0, 1.0)[:, None, None]
-    # Совсем вырожденные точки — радиально от центра кольца.
-    nn = np.linalg.norm(n, axis=2, keepdims=True)
-    rad = rel / np.maximum(np.linalg.norm(rel, axis=2, keepdims=True), 1e-9)
-    n = np.where(nn > 1e-9, n / np.maximum(nn, 1e-12), rad)
-    return n
+    return _native.mesh_normals(np.asarray(P, float))
 
 
 A_FINE = np.linspace(0, 2 * pi, 96, endpoint=False)  # для тени: терминатор без ступенек

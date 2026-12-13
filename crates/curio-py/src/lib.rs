@@ -14,6 +14,7 @@ use curio::raster;
 use curio::rng::Rng;
 
 mod conv;
+mod fabric_py;
 mod ink_py;
 mod leaf_py;
 mod paint_py;
@@ -96,8 +97,8 @@ fn rasterize<'py>(
         let d = read_f64(&t.1)?;
         let n = if want_normal { Some(read_f64(&t.2)?) } else { None };
         let tri = read_i64(&t.3)?;
-        if uv.len() != 2 * d.len() || tri.len() % 3 != 0 {
-            return Err(PyValueError::new_err("rasterize: uv (V,2), d (V,), tri (T,3)"));
+        if uv.len() != 2 * d.len() || tri.len() % 3 != 0 || n.as_ref().is_some_and(|v| v.len() != 3 * d.len()) {
+            return Err(PyValueError::new_err("rasterize: uv (V,2), d (V,), n (V,3), tri (T,3)"));
         }
         if tri.iter().any(|&i| i < 0 || i as usize >= d.len()) {
             return Err(PyValueError::new_err("rasterize: индекс вершины вне сетки"));
@@ -181,6 +182,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resize, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_valid, m)?)?;
     m.add_class::<PyRng>()?;
+    fabric_py::register(m)?;
     ink_py::register(m)?;
     leaf_py::register(m)?;
     post_py::register(m)?;

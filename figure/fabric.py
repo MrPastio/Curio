@@ -33,6 +33,7 @@ from math import pi
 
 import numpy as np
 
+from .. import _native
 from .geom import Z, ortho_part, unit, v3
 from .volume import FreeSection
 
@@ -109,11 +110,6 @@ class Guide:
         return float(np.arctan2(np.dot(d, self.E2[i]), np.dot(d, self.E1[i]))) % (2 * pi)
 
 
-def _cr(p0, p1, p2, p3, t):
-    t2, t3 = t * t, t * t * t
-    return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
-
-
 def guide(secs, step=1.6, K_=K, e1_hint=None, s0=0.0):
     """Направляющая по эллиптическим сечениям тела: центры и полуоси — сплайном, кольца — через
     равные step см по дуге. Ось ширины каждого кольца — ось u сечения тела (закрутка предплечья
@@ -128,19 +124,8 @@ def guide(secs, step=1.6, K_=K, e1_hint=None, s0=0.0):
             Us[i] = -Us[i]
         if np.dot(Vs[i], Vs[i - 1]) < 0:
             Vs[i] = -Vs[i]
-    per = 8
-    cs, us, vs = [], [], []
-    for i in range(n - 1):
-        a, b, c, d = max(0, i - 1), i, i + 1, min(n - 1, i + 2)
-        for j in range(per):
-            t = j / per
-            cs.append(_cr(Cs[a], Cs[b], Cs[c], Cs[d], t))
-            us.append(_cr(Us[a], Us[b], Us[c], Us[d], t))
-            vs.append(_cr(Vs[a], Vs[b], Vs[c], Vs[d], t))
-    cs.append(Cs[-1])
-    us.append(Us[-1])
-    vs.append(Vs[-1])
-    cs, us, vs = np.array(cs), np.array(us), np.array(vs)
+    controls = np.stack((Cs, Us, Vs), axis=1).astype(float, copy=False)
+    cs, us, vs = _native.densify(controls, 8).swapaxes(0, 1)
     seg = np.linalg.norm(np.diff(cs, axis=0), axis=1)
     acc = np.concatenate([[0], np.cumsum(seg)])
     L = acc[-1]
@@ -283,72 +268,9 @@ class Tube:
 
     def depth(self, Q):
         Q = np.asarray(Q, float)
-        n = len(Q)
-        pen = np.full(n, -np.inf)
-        out = np.zeros((n, 3))
-        if n == 0:
-            return pen, out
-        rmax = self.R.max()
-        near = np.all((Q >= self.lo - rmax * 0.2) & (Q <= self.hi + rmax * 0.2), axis=1)
-        if not near.any():
-            return pen, out
-        q = Q[near]
-        S = len(self.C)
-        M = self.R.shape[1]
-        if S == 1:
-            a = self.C[:1]
-            seg = np.cross(self.E1[:1], self.E2[:1]) * 1e-3
-        else:
-            a = self.C[:-1]
-            seg = self.C[1:] - self.C[:-1]
-        L2 = np.maximum(np.einsum("sk,sk->s", seg, seg), 1e-12)
-        L = np.sqrt(L2)
-        ax = seg / L[:, None]
-        rel = q[:, None, :] - a[None]  # (n, m, 3)
-        t = np.einsum("nmk,mk->nm", rel, seg) / L2[None]
-        tc = np.clip(t, 0, 1)
-        over = (t - tc) * L[None]  # см за концом звена
-        m = len(a)
-        valid = over == 0
-        if self.cap[0]:
-            valid[:, 0] |= t[:, 0] < 0
-        if self.cap[-1]:
-            valid[:, m - 1] |= t[:, m - 1] > 1
-        i1 = np.minimum(np.arange(m) + 1, S - 1)
-        e1 = self.E1[:m][None] * (1 - tc[..., None]) + self.E1[i1][None] * tc[..., None]
-        e1 = e1 - ax[None] * np.einsum("nmk,mk->nm", e1, ax)[..., None]
-        e1 /= np.maximum(np.linalg.norm(e1, axis=2, keepdims=True), 1e-9)
-        e2 = np.cross(ax[None], e1)
-        d = rel - tc[..., None] * seg[None]
-        x = np.einsum("nmk,nmk->nm", d, e1)
-        y = np.einsum("nmk,nmk->nm", d, e2)
-        rho = np.hypot(x, y)
-        f = (np.arctan2(y, x) % (2 * pi)) / (2 * pi) * M
-        j0 = np.floor(f).astype(int) % M
-        j1 = (j0 + 1) % M
-        wj = f - np.floor(f)
-        rows0 = self.R[:m]
-        rows1 = self.R[i1]
-        mi = np.broadcast_to(np.arange(m)[None], j0.shape)
-        r0 = rows0[mi, j0] * (1 - wj) + rows0[mi, j1] * wj
-        r1 = rows1[mi, j0] * (1 - wj) + rows1[mi, j1] * wj
-        r = r0 * (1 - tc) + r1 * tc
-        dist = np.sqrt(rho * rho + over * over)
-        p = np.where(valid, r - dist, -np.inf)
-        best = np.argmax(p, axis=1)
-        ii = np.arange(len(q))
-        pb = p[ii, best]
-        rb = rho[ii, best]
-        ob = over[ii, best]
-        radial = (x[ii, best, None] * e1[ii, best] + y[ii, best, None] * e2[ii, best])
-        dirv = radial + ax[best] * ob[:, None]
-        nrm = np.linalg.norm(dirv, axis=1, keepdims=True)
-        fallback = e1[ii, best]
-        dirv = np.where(nrm > 1e-6, dirv / np.maximum(nrm, 1e-12), fallback)
-        del rb
-        pen[near] = pb
-        out[near] = dirv
-        return pen, out
+        if not Q.size and Q.ndim == 1:
+            Q = Q.reshape(0, 3)
+        return _native.tube_depth(Q, self.C, self.E1, self.E2, self.R, tuple(self.cap))
 
 
 class Sdf:
@@ -469,10 +391,7 @@ def drape(top, rows, colliders, flare=0.0, hoop=None, down=GRAVITY, gap=0.35, ou
                 # Жёсткость по кругу: опора передаётся соседним прядям (берётся большая из своей и
                 # сглаженной), ряд не рассыпается — колено под тканью, а не между прядями. Свободный
                 # ряд не трогается, поэтому А-силуэт не сжимается.
-                D = Qp - Qf
-                Ds = _ring_avg(D, sheet, stiff)
-                D = np.where(np.linalg.norm(Ds, axis=1, keepdims=True) > np.linalg.norm(D, axis=1, keepdims=True), Ds, D)
-                Qp = Qf + D
+                Qp = _native.cloth_contact(Qf[None], Qp[None], hit[None], sheet, stiff, None)[0]
             Q = Qp
             if hoop is not None:
                 Q = hoop_limit(Q, hoop[i], sheet=sheet)
@@ -494,40 +413,19 @@ def hang(X, rows, colliders, hoop=None, sheet=False, gap=0.35, iters=16, frictio
     провисает мягко. X (n + 1, K, 3) → то же."""
     X = np.array(X, float, copy=True)
     n = len(X) - 1
+    if n == 0:
+        return X
     rows = np.asarray(rows, float)
+    rest = None
+    if hoop is not None:
+        rest = np.broadcast_to(np.asarray(hoop, float).reshape(n, -1), (n, X.shape[1]))
     g = 0.35 * float(rows.mean())
     for _ in range(iters):
         X0 = X.copy()
         X[1:] += down * g
-        for _ in range(2):
-            # снизу вверх: вес нижней ткани тянет верхнюю (обе стороны звена двигаются)
-            for i in range(n, 1, -1):
-                d = X[i] - X[i - 1]
-                L = np.linalg.norm(d, axis=1, keepdims=True)
-                ex = np.maximum(L - rows[i - 1], 0) / np.maximum(L, 1e-9) * d
-                X[i] -= 0.5 * ex
-                X[i - 1] += 0.5 * ex
-            # сверху вниз: от закреплённого края длина прядей точная
-            for i in range(1, n + 1):
-                d = X[i] - X[i - 1]
-                L = np.linalg.norm(d, axis=1, keepdims=True)
-                X[i] = X[i - 1] + d * np.minimum(1.0, rows[i - 1] / np.maximum(L, 1e-9))
-                if hoop is not None:
-                    X[i] = hoop_limit(X[i], hoop[i - 1], iters=1, sheet=sheet)
+        X = _native.constrain(X, rows, sheet, rest)
         Q, hit = push(X[1:], colliders, gap, iters=1)
-        if stiff and hit.any():
-            D = Q - X[1:]
-            Ds = np.stack([_ring_avg(Dr, sheet, stiff) for Dr in D])
-            D = np.where(np.linalg.norm(Ds, axis=-1, keepdims=True) > np.linalg.norm(D, axis=-1, keepdims=True), Ds, D)
-            Q = X[1:] + D
-            hit = hit | (np.linalg.norm(D, axis=-1) > 1e-6)
-        # трение: у точек на опоре скольжение вдоль неё за шаг гасится
-        D = Q - X0[1:]
-        N = Q - X[1:]
-        Nn = np.linalg.norm(N, axis=-1, keepdims=True)
-        nrm = N / np.maximum(Nn, 1e-9)
-        tang = D - np.sum(D * nrm, axis=-1, keepdims=True) * nrm
-        X[1:] = np.where(hit[..., None], Q - friction * tang, Q)
+        X[1:] = _native.cloth_contact(X[1:], Q, hit, sheet, stiff, (X0[1:], friction))
         if np.abs(X - X0).max() < tol:
             break
     X[1:], _ = push(X[1:], colliders, gap, iters=2)
@@ -549,16 +447,6 @@ def refine(P, colliders, gap=0.3, k=2):
     return Q
 
 
-def _ring_avg(D, sheet, k):
-    """Сглаживание по кругу (или вдоль листа) с весом k: себя (1 − k), соседей k/2."""
-    if sheet:
-        nb = D.copy()
-        nb[1:-1] = 0.5 * (D[:-2] + D[2:])
-    else:
-        nb = 0.5 * (np.roll(D, 1, axis=0) + np.roll(D, -1, axis=0))
-    return D + k * (nb - D)
-
-
 def unit_rows(V):
     V = np.asarray(V, float)
     return V / np.maximum(np.linalg.norm(V, axis=-1, keepdims=True), 1e-9)
@@ -566,22 +454,9 @@ def unit_rows(V):
 
 def hoop_limit(Q, rest, iters=3, sheet=False):
     """Круг ткани: соседние пряди не расходятся дальше rest (длина ткани между ними); ближе — можно."""
-    Q = Q.copy()
-    Kp = len(Q)
-    rest = np.broadcast_to(np.asarray(rest, float), (Kp,))
-    for _ in range(iters):
-        nb = np.roll(Q, -1, axis=0)
-        d = nb - Q
-        L = np.linalg.norm(d, axis=1)
-        ex = np.maximum(L - rest, 0.0)
-        if sheet:
-            ex[-1] = 0.0
-        if not ex.any():
-            break
-        corr = d / np.maximum(L, 1e-9)[:, None] * (ex * 0.5)[:, None]
-        Q += corr
-        Q -= np.roll(corr, 1, axis=0)
-    return Q
+    Q = np.asarray(Q, float)
+    rest = np.broadcast_to(np.asarray(rest, float), (len(Q),))
+    return _native.hoop_limit(Q, rest, max(0, iters), sheet)
 
 
 def hoop_strain(P, rest, sheet=False):

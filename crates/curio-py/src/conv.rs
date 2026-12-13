@@ -8,12 +8,13 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-/// Плоские данные массива в порядке C: без копии, если массив непрерывный.
+/// Плоские данные массива в порядке C: без копии только для непрерывных строк.
 pub fn flat<'a, T: Element + Copy, D: Dimension>(r: &'a PyReadonlyArray<'_, T, D>) -> Cow<'a, [T]> {
-    match r.as_slice() {
-        Ok(s) => Cow::Borrowed(s),
-        Err(_) => Cow::Owned(r.as_array().iter().copied().collect()),
+    // as_slice принимает и порядок Fortran, где подряд лежат столбцы.
+    if r.is_c_contiguous() && let Ok(s) = r.as_slice() {
+        return Cow::Borrowed(s);
     }
+    Cow::Owned(r.as_array().iter().copied().collect())
 }
 
 /// Картинка float как плоский f32 с формой и исходным типом.
@@ -28,10 +29,7 @@ impl F32Arr {
         if let Ok(a) = obj.cast::<PyArrayDyn<f32>>() {
             let r = a.readonly();
             let shape = r.shape().to_vec();
-            let data = match r.as_slice() {
-                Ok(s) => s.to_vec(),
-                Err(_) => r.as_array().iter().copied().collect(),
-            };
+            let data = flat(&r).into_owned();
             return Ok(F32Arr { data, shape, f64_in: false });
         }
         if let Ok(a) = obj.cast::<PyArrayDyn<f64>>() {
@@ -69,10 +67,7 @@ pub fn out_like<'py>(py: Python<'py>, a: &F32Arr, v: Vec<f32>) -> PyResult<Bound
 pub fn read_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     if let Ok(a) = obj.cast::<PyArrayDyn<f64>>() {
         let r = a.readonly();
-        return Ok(match r.as_slice() {
-            Ok(s) => s.to_vec(),
-            Err(_) => r.as_array().iter().copied().collect(),
-        });
+        return Ok(flat(&r).into_owned());
     }
     if let Ok(a) = obj.cast::<PyArrayDyn<f32>>() {
         return Ok(a.readonly().as_array().iter().map(|&v| v as f64).collect());
@@ -86,10 +81,7 @@ pub fn read_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
 pub fn read_i64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     if let Ok(a) = obj.cast::<PyArrayDyn<i64>>() {
         let r = a.readonly();
-        return Ok(match r.as_slice() {
-            Ok(s) => s.to_vec(),
-            Err(_) => r.as_array().iter().copied().collect(),
-        });
+        return Ok(flat(&r).into_owned());
     }
     let np = obj.py().import("numpy")?;
     let a = np.call_method1("ascontiguousarray", (obj, "int64"))?;
