@@ -16,6 +16,7 @@ use curio::rng::Rng;
 mod conv;
 mod ink_py;
 mod leaf_py;
+mod post_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
 pub(crate) fn border_of(name: &str) -> PyResult<Border> {
@@ -180,5 +181,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRng>()?;
     ink_py::register(m)?;
     leaf_py::register(m)?;
+    post_py::register(m)?;
     Ok(())
 }

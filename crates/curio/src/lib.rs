@@ -9,6 +9,7 @@ pub mod ink;
 pub mod leaf;
 pub mod np;
 pub mod par;
+pub mod post;
 pub mod raster;
 pub mod rng;
 pub mod warp;
