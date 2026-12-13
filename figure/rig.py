@@ -24,6 +24,7 @@ from math import degrees
 
 import numpy as np
 
+from .. import _native
 from .geom import X, Y, Z, angle_between, frame, ortho_part, rx, ry, rz, unit, v3
 
 SIDES = {"r": 1, "l": -1}
@@ -54,6 +55,7 @@ JOINTS = (
 )
 PARENT = dict(JOINTS)
 ORDER = [j for j, _ in JOINTS]
+_PARENTS = tuple(ORDER.index(par) if par else None for _, par in JOINTS)
 
 # Пределы суставов (градусы). Источник — средние амплитуды движений взрослого
 # (ортопедические таблицы), с запасом для рисованной игры.
@@ -82,29 +84,33 @@ def side_of(joint):
     return SIDES.get(joint.split(".")[-1], 0) if "." in joint else 0
 
 
-def local_matrix(joint, a):
-    """Углы сустава (словарь, градусы) → локальный поворот."""
+def _turns(joint, a):
+    """Порядок поворотов и знаки анатомических углов. Оси 0, 1, 2 соответствуют x, y, z."""
     k, s = kind(joint), side_of(joint)
     g = a.get
     if k in ("pelvis", "spine", "chest", "neck", "head"):
-        return rz(g("turn", 0)) @ rx(-g("bend", 0)) @ ry(g("side", 0))
+        return [(2, g("turn", 0)), (0, -g("bend", 0)), (1, g("side", 0))]
     if k == "clav":
-        return rz(s * g("forward", 0)) @ ry(-s * g("shrug", 0))
-    if k == "shoulder":
-        return rx(g("forward", 0)) @ ry(-s * g("out", 0)) @ rz(s * g("twist", 0))
+        return [(2, s * g("forward", 0)), (1, -s * g("shrug", 0))]
+    if k in ("shoulder", "hip"):
+        return [(0, g("forward" if k == "shoulder" else "flex", 0)),
+                (1, -s * g("out", 0)), (2, s * g("twist", 0))]
     if k == "elbow":
-        return rx(g("bend", 0)) @ rz(s * g("twist", 0))
+        return [(0, g("bend", 0)), (2, s * g("twist", 0))]
     if k == "wrist":
-        return ry(s * g("flex", 0)) @ rx(g("dev", 0))
-    if k == "hip":
-        return rx(g("flex", 0)) @ ry(-s * g("out", 0)) @ rz(s * g("twist", 0))
+        return [(1, s * g("flex", 0)), (0, g("dev", 0))]
     if k == "knee":
-        return rx(-g("bend", 0))
+        return [(0, -g("bend", 0))]
     if k == "ankle":
-        return rx(g("flex", 0)) @ ry(s * g("roll", 0))
+        return [(0, g("flex", 0)), (1, s * g("roll", 0))]
     if k == "toe":
-        return rx(g("bend", 0))
+        return [(0, g("bend", 0))]
     raise KeyError(joint)
+
+
+def local_matrix(joint, a):
+    """Углы сустава (словарь, градусы) → локальный поворот."""
+    return np.asarray(_native.local_matrix(_turns(joint, a)))
 
 
 def _euler_spine(R):
@@ -378,12 +384,14 @@ class Rig:
     def solve(self, pose: Pose) -> Skel:
         b = self.build
         notes = []
-        L = {j: local_matrix(j, pose.angles.get(j, {})) for j in ORDER}
+        turns = [_turns(j, pose.angles.get(j, {})) for j in ORDER]
         rp = list(pose.root)
         if rp[2] is None:
             rp[2] = self.rest["pelvis"][2]
         root_R = rz(pose.heading)
-        p, R = self.fk(rp, root_R, L)
+        offsets = np.asarray([self.offset[j] for j in ORDER], float)
+        arrays = _native.forward(rp, root_R.tolist(), _PARENTS, offsets, turns)
+        p, R, L = (dict(zip(ORDER, values)) for values in arrays)
         for n, goal in pose.plant.items():
             self._plant(n, goal, p, R, L, notes, root_R)
         for n, goal in pose.reach.items():
@@ -397,26 +405,12 @@ class Rig:
     @staticmethod
     def two_bone(a, t, l1, l2, pole, notes, name):
         """Средний сустав двухзвенника. Длины сохраняются; недостижимая цель — заметка и упор."""
-        d = t - a
-        dist = float(np.linalg.norm(d))
-        reach = l1 + l2
-        if dist > reach * 0.9995:
-            notes.append(("unreachable", name, round(dist - reach, 2)))
-            t = a + unit(d) * reach * 0.9995
-            d = t - a
-            dist = reach * 0.9995
-        if dist < abs(l1 - l2) + 1e-3:
-            notes.append(("too_close", name, round(dist, 2)))
-            t = a + unit(d, Y) * (abs(l1 - l2) + 1e-3)
-            d = t - a
-            dist = abs(l1 - l2) + 1e-3
-        u = d / dist
-        along = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist)
-        h = np.sqrt(max(0.0, l1 * l1 - along * along))
-        side = ortho_part(np.asarray(pole, float) - a, u)
-        if np.linalg.norm(side) < 1e-6:
-            side = ortho_part(Z if abs(u[2]) < 0.9 else Y, u)
-        return a + u * along + unit(side) * h, t
+        joint, target, overshoot, close = _native.two_bone(a, t, l1, l2, pole)
+        if overshoot is not None:
+            notes.append(("unreachable", name, round(overshoot, 2)))
+        if close is not None:
+            notes.append(("too_close", name, round(close, 2)))
+        return np.asarray(joint), np.asarray(target)
 
     def _reach(self, n, goal: Reach, p, R, L, notes):
         s = SIDES[n]

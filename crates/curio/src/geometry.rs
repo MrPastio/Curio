@@ -1,6 +1,18 @@
 //! Объёмные фигуры: цепочки сечений и нормали сетки.
 use std::array::from_fn;
 pub type Point = [f64; 3];
+pub type Matrix = [Point; 3];
+
+// Умножение двух матриц 3×3 в порядке BLAS (GEMM).
+pub(crate) fn scalar(a: Point, b: Point) -> f64 {
+    a[2].mul_add(b[2], a[1].mul_add(b[1], a[0] * b[0]))
+}
+
+// Для матрицы 3×3 на вектор BLAS сначала умножает вторую пару, затем
+// прибавляет первую и третью с одним округлением на каждую пару (GEMV).
+pub(crate) fn matvec_row(a: Point, b: Point) -> f64 {
+    a[2].mul_add(b[2], a[0].mul_add(b[0], a[1] * b[1]))
+}
 
 // Порядок слагаемых как у einsum для последней оси длиной 3.
 pub(crate) fn dot(a: Point, b: Point) -> f64 {

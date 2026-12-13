@@ -1,14 +1,10 @@
 //! Пальцы кисти и поиск первого контакта с поверхностью.
-use crate::geometry::{Point, cross, norm, sub};
+use crate::geometry::{Point, cross, matvec_row, norm, scalar, sub};
 use std::array::from_fn;
 
-pub type Matrix = [Point; 3];
+pub use crate::geometry::Matrix;
 pub type Angles = [f64; 5];
 pub type Profile = [f64; 4];
-
-fn scalar(a: Point, b: Point) -> f64 {
-    a[2].mul_add(b[2], a[1].mul_add(b[1], a[0] * b[0]))
-}
 
 fn unit(p: Point) -> Point {
     let len = norm(p);
@@ -178,7 +174,7 @@ impl Palm {
                 let mut local: Point =
                     from_fn(|j| (p.a[j] + (p.b[j] - p.a[j]) * t + p.n[j] * (pad * r)) * self.scale);
                 local[0] *= self.mirror;
-                let world = from_fn(|j| self.wrist[j] + scalar(self.rotation[j], local));
+                let world = from_fn(|j| self.wrist[j] + matvec_row(self.rotation[j], local));
                 out.push((world, r * self.scale * depth * self.squeeze));
             }
         }
