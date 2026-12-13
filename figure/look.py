@@ -263,7 +263,7 @@ def _shading(leaf, p, cam, light, L3, l2, k):
                 continue
             j = np.argmax(np.where(f, lam[i], -9))
             if lam[i][j] > 0.35:
-                line.append((cp.uv[i][j], lam[i][j], np.linalg.norm(cp.uv[i] - cp.c2[i], axis=1).max()))
+                line.append((cp.uv[i][j], lam[i][j], np.linalg.norm(cp.uv[i] - cp.c2[i], axis=1).max(), cp.depth[i][j]))
         if len(line) >= 2:
             streaks.append(line)
     # Мягкость края тени — от толщины формы на экране: палец и бедро в одном кадре выглядят одинаково.
@@ -305,10 +305,21 @@ def _shading(leaf, p, cam, light, L3, l2, k):
     # Мягкий блик вдоль формы (как свет на трубе), шириной в полформы.
     sheen = m.sheen or m.lit
     for line in streaks:
-        pts = np.array([q for q, _, _ in line])
-        w = np.median([r for _, _, r in line])
-        brush_line(leaf, pts, sheen, max(1.5, 0.9 * w), m.gloss * 0.5, tin=0.3, tout=0.3)
-        brush_line(leaf, pts, sheen, max(1.0, 0.35 * w), m.gloss, tin=0.3, tout=0.3)
+        pts = np.array([q for q, _, _, _ in line])
+        dd = np.array([z for _, _, _, z in line])
+        w = np.median([r for _, _, r, _ in line])
+        # Блик только там, где цепочка — ближний слой поверхности: купол стыка внутри соседней
+        # детали (локоть рукава) своего блика сквозь неё не даёт.
+        (x0, y0, s_, nx, ny), depth = p.gbuf
+        gi = np.clip(np.rint((pts[:, 0] - x0) / s_).astype(int), 0, nx - 1)
+        gj = np.clip(np.rint((pts[:, 1] - y0) / s_).astype(int), 0, ny - 1)
+        front = depth[gj, gi]
+        vis = np.isfinite(front) & (dd <= front + 0.35)
+        for idx in _open_runs(vis):
+            if len(idx) < 2:
+                continue
+            brush_line(leaf, pts[idx], sheen, max(1.5, 0.9 * w), m.gloss * 0.5, tin=0.3, tout=0.3)
+            brush_line(leaf, pts[idx], sheen, max(1.0, 0.35 * w), m.gloss, tin=0.3, tout=0.3)
 
 
 def _occlusion_shadow(leaf, p, projs, light, l2, k):

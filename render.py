@@ -209,8 +209,10 @@ def render(shot, name, fps=24, res=1.0, workers=None, t0=0.0, t1=None, encode=Tr
         log(f'{title}: {len(todo)} кадров; первый за {time.time() - st:.1f} с, память кадра ~{per / 2 ** 30:.1f} ГБ, '
             f'процессов {nw}')
         if rest:
+            # Подряд идущие кадры — одному процессу: кэши по времени (инерция ткани) переиспользуются.
+            cs = int(np.clip(len(rest) // (nw * 3), 2, 16))
             with mp.get_context('fork').Pool(nw, initializer=_init, initargs=(fn,)) as pool:
-                for k, _ in enumerate(pool.imap_unordered(_one, rest, chunksize=2), 2):
+                for k, _ in enumerate(pool.imap_unordered(_one, rest, chunksize=cs), 2):
                     if k % 24 == 0:
                         el = time.time() - st
                         log(f'  {k}/{len(todo)} кадров, {el:.0f} с, осталось ~{el / k * (len(todo) - k):.0f} с')

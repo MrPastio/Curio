@@ -19,6 +19,7 @@ from ..brush import Leaf, grad
 from ..post import finish
 from . import body as B
 from . import cloth as C
+from . import fabric as FB
 from . import hand as HN
 from . import head as HD
 from . import look, scene
@@ -306,6 +307,24 @@ SHOTS = [(0, 5, shot_hand), (5, 11, shot_handover), (11, 17, shot_sit), (17, 21,
 CHECK = Checker()
 
 
+_HIST = {}
+
+
+def history(fn, a, name):
+    """Позы фигуры name в плане fn с его начала a — для инерции ткани (одна на план и фигуру,
+    чтобы спокойные формы ткани кэшировались между кадрами)."""
+    key = (fn.__name__, name)
+    if key not in _HIST:
+        def pose(tt, fn=fn, name=name):
+            for f, sk, _ in fn(tt)[0]:
+                if f.name == name:
+                    return sk
+            return None
+
+        _HIST[key] = FB.History(pose, key=f"{fn.__name__}.{name}", t0=a)
+    return _HIST[key]
+
+
 def frame(t):
     for a, b, fn in SHOTS:
         if a <= t < b or (fn is SHOTS[-1][2] and t >= a):
@@ -316,8 +335,9 @@ def frame(t):
     surfs = []
     feet = []
     figs = {}
+    env = [pr for pr in props if hasattr(pr, "sdf")]
     for fig, sk, grips in actors:
-        surfs += fig.surfaces(sk, grips)
+        surfs += fig.surfaces(sk, grips, t=t, history=history(fn, a, fig.name), env=env)
         feet += [sk.p["ankle.r"], sk.p["ankle.l"]]
         figs[fig.name] = (fig, sk, fig.last_geos)
     for pr in props:

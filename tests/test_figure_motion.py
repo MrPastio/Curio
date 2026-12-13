@@ -132,7 +132,7 @@ class Shoulders(unittest.TestCase):
                 sk = fig.solve(rig.stand(fig.rig))
                 for n in rig.SIDES:
                     sleeve, lining = top._sleeve(sk, fig, n)
-                    edge = sleeve.chains[0][-1]
+                    edge = sleeve.chains[-1][-1]  # край манжеты — конец последней детали рукава
                     np.testing.assert_allclose(edge.points(), lining.chains[0][-1].points())
                     self.assertLess(np.linalg.norm(edge.c - sk.p[f"wrist.{n}"]), 1)
 

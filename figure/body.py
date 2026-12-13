@@ -385,9 +385,10 @@ class Figure:
                                  joins=((wj, p[f"wrist.{n}"], 0.14 * hh),))
         return out
 
-    def surfaces(self, sk, grips=None, t=0.0, history=None):
+    def surfaces(self, sk, grips=None, t=0.0, history=None, env=()):
         """Все поверхности фигуры в позе sk. grips: 'r'/'l' → hand.Grip или готовый HandGeo.
-        t — время (для вторичного движения одежды), history — функция t → Skel (прошлые позы)."""
+        t — время, history — позы во времени (fabric.History или функция t → Skel): инерция подола,
+        фартука, концов платка; env — предметы с sdf, сквозь которые ткань не проходит."""
         from .hand import HandGeo, relaxed
 
         grips = grips or {}
@@ -400,7 +401,9 @@ class Figure:
         if self.head is not None and "head" not in cov:
             # Платок прячет волосы и уши, шапка-ушанка — уши: их просто нет в кадре.
             out += [s for s in self.head.surfaces(sk, self) if s.name[len(self.name) + 1:] not in cov]
-        for g in self.garments:
-            out += g.surfaces(sk, self, t=t, history=history)
+        from .cloth import dress
+
+        # Кисти уже решены: перчатки (cloth.Gloves) шьются по тем же фалангам.
         self.last_geos = geos
+        out += dress(self, sk, t=t, history=history, env=env)
         return out

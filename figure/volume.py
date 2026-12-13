@@ -66,6 +66,92 @@ class Section:
         return Section(self.c + d, self.u.copy(), self.v.copy())
 
 
+class FreeSection(Section):
+    """Сечение произвольной формы: явные точки pts (K, 3) по кругу (ткань — складки, подол,
+    вмятины от тела). c, u, v — вписанный эллипс (центр и главные оси) для мест, где нужен
+    размер и направление сечения; рисуется форма по самим точкам.
+
+    Все сечения одной цепочки должны иметь одинаковое K и общее начало отсчёта (точка 0 — на
+    одной «нити» ткани), иначе поверхность между кольцами перекрутится. Нормали такой цепочки
+    считаются по сетке (volume.project_chain), а не по формуле эллипса."""
+
+    def __init__(self, pts, c=None, u=None, v=None):
+        pts = np.asarray(pts, np.float64)
+        self.pts = pts
+        if c is None or u is None or v is None:
+            c, u, v = _fit_ellipse(pts)
+        self.c, self.u, self.v = np.asarray(c, float), np.asarray(u, float), np.asarray(v, float)
+
+    def __repr__(self):
+        return f"FreeSection(K={len(self.pts)}, c={np.round(self.c, 2)})"
+
+    def _interp(self, ang):
+        K = len(self.pts)
+        x = (np.asarray(ang, float) % (2 * pi)) / (2 * pi) * K
+        i = np.floor(x).astype(int) % K
+        w = (x - np.floor(x))[..., None]
+        return self.pts[i] * (1 - w) + self.pts[(i + 1) % K] * w
+
+    def points(self, ang=None):
+        if ang is None:
+            return self.pts.copy()
+        return self._interp(ang)
+
+    def at(self, ang):
+        """Точка «нити» ткани под углом ang (доля круга по выкройке, не угол эллипса)."""
+        return self._interp(ang)
+
+    def normal_plane(self, ang):
+        P = self._interp(np.asarray(ang, float))
+        K = len(self.pts)
+        d = 2 * pi / K
+        tg = self._interp(np.asarray(ang, float) + d) - self._interp(np.asarray(ang, float) - d)
+        n = np.cross(tg, self.axis)
+        out = P - self.c
+        sgn = np.sign(np.sum(n * out, axis=-1, keepdims=True))
+        sgn[sgn == 0] = 1
+        n = n * sgn
+        return n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-12)
+
+    def scaled(self, k1, k2=None, add1=0.0, add2=0.0):
+        k2 = k1 if k2 is None else k2
+        r1, r2 = max(np.linalg.norm(self.u), 1e-9), max(np.linalg.norm(self.v), 1e-9)
+        eu, ev = self.u / r1, self.v / r2
+        rel = self.pts - self.c
+        a, b = rel @ eu, rel @ ev
+        rest = rel - np.outer(a, eu) - np.outer(b, ev)
+        f1, f2 = (r1 * k1 + add1) / r1, (r2 * k2 + add2) / r2
+        pts = self.c + np.outer(a * f1, eu) + np.outer(b * f2, ev) + rest
+        return FreeSection(pts, self.c.copy(), eu * (r1 * k1 + add1), ev * (r2 * k2 + add2))
+
+    def moved(self, d):
+        d = np.asarray(d, float)
+        return FreeSection(self.pts + d, self.c + d, self.u.copy(), self.v.copy())
+
+
+def _fit_ellipse(pts, axis=None):
+    """Центр и главные полуоси плоского (или почти плоского) кольца точек."""
+    c = pts.mean(axis=0)
+    X = pts - c
+    if axis is None:
+        _, _, vt = np.linalg.svd(X, full_matrices=False)
+        axis = vt[2]
+    axis = unit(axis, fallback=(0, 0, 1))
+    Xp = X - np.outer(X @ axis, axis)
+    cov = Xp.T @ Xp
+    w, V = np.linalg.eigh(cov)
+    e1 = V[:, 2]
+    e1 = unit(e1 - axis * (e1 @ axis), fallback=np.cross(axis, (1, 0, 0)) if abs(axis[0]) < 0.9 else (0, 1, 0))
+    e2 = np.cross(axis, e1)
+    r1 = max(float(np.abs(Xp @ e1).max()), 1e-6)
+    r2 = max(float(np.abs(Xp @ e2).max()), 1e-6)
+    return c, e1 * r1, e2 * r2
+
+
+def is_free(chain):
+    return any(isinstance(s, FreeSection) for s in chain)
+
+
 def section(c, axis, side, r1, r2=None, off=(0.0, 0.0)):
     """Сечение в точке c, перпендикулярное оси axis. side — направление ширины (будет
     перпендикулярно оси), r1 — полуширина, r2 — полутолщина, off — сдвиг центра (по ширине, по толщине)."""
@@ -137,11 +223,14 @@ class Surface:
 
     def over_margin(self, other):
         """Насколько (см) эта поверхность считается ближе другой при равной глубине: волосы поверх
-        головы, рукав поверх руки. Тонкий слой не спорит с тем, на чём лежит."""
-        best = 0.0
+        головы, рукав поверх руки. Тонкий слой не спорит с тем, на чём лежит. Решает самый точный
+        ключ (длиннейший префикс имени или группы): «поверх всей фигуры, кроме пальто» — это два
+        ключа, общий и частный."""
+        best, best_len = 0.0, -1
         for key, m in self.over.items():
             if other.name.startswith(key) or (other.group and other.group.startswith(key)):
-                best = max(best, m)
+                if len(key) > best_len or (len(key) == best_len and m > best):
+                    best, best_len = m, len(key)
         return best
 
     def sections(self):
@@ -176,6 +265,9 @@ def align(chain):
         return []
     out = [chain[0]]
     for s in chain[1:]:
+        if isinstance(s, FreeSection) or isinstance(out[-1], FreeSection):
+            out.append(s)  # у свободного сечения форма задана точками: оси не переворачиваем
+            continue
         u, w = s.u, s.v
         if np.dot(u, out[-1].u) < 0:
             u = -u
@@ -192,6 +284,8 @@ def densify(chain, per=3):
     n = len(chain)
     if n < 2 or per < 2:
         return chain
+    if is_free(chain):
+        return _densify_free(chain, per)
     us, vs = [s.u for s in chain], [s.v for s in chain]
     cs = [s.c for s in chain]
     out = []
@@ -206,6 +300,54 @@ def densify(chain, per=3):
     return out
 
 
+def _densify_free(chain, per):
+    Ps = [s.points() for s in chain]
+    n = len(chain)
+    out = []
+    for i in range(n - 1):
+        a, b, c, d = max(0, i - 1), i, i + 1, min(n - 1, i + 2)
+        out.append(chain[i])
+        for j in range(1, per):
+            out.append(FreeSection(_cr(Ps[a], Ps[b], Ps[c], Ps[d], j / per)))
+    out.append(chain[-1])
+    return out
+
+
+def mesh_normals(P):
+    """Нормали сетки (S, N, 3) замкнутых колец: поперёк — по соседям на кольце, вдоль — по соседним
+    кольцам; наружу — по направлению обхода каждого кольца (вогнутая складка не переворачивает)."""
+    S, N, _ = P.shape
+    ta = np.roll(P, -1, axis=1) - np.roll(P, 1, axis=1)
+    if S > 1:
+        tl = np.empty_like(P)
+        tl[1:-1] = P[2:] - P[:-2]
+        tl[0] = P[1] - P[0]
+        tl[-1] = P[-1] - P[-2]
+    else:
+        tl = np.zeros_like(P)
+    C = P.mean(axis=1, keepdims=True)
+    if S > 1:
+        ax = np.empty((S, 3))
+        ax[1:-1] = C[2:, 0] - C[:-2, 0]
+        ax[0] = C[1, 0] - C[0, 0]
+        ax[-1] = C[-1, 0] - C[-2, 0]
+    else:
+        ax = np.tile([0.0, 0.0, 1.0], (S, 1))
+    axn = ax / np.maximum(np.linalg.norm(ax, axis=1, keepdims=True), 1e-9)
+    # Вдоль: если соседние кольца слиплись (кончик купола), берём ось цепочки.
+    tln = np.linalg.norm(tl, axis=2, keepdims=True)
+    tl = np.where(tln > 1e-6, tl, axn[:, None, :])
+    n = np.cross(ta, tl)
+    rel = P - C
+    wind = np.einsum("sk,sk->s", np.cross(rel, np.roll(rel, -1, axis=1)).sum(axis=1), axn)
+    n = n * np.where(wind < 0, -1.0, 1.0)[:, None, None]
+    # Совсем вырожденные точки — радиально от центра кольца.
+    nn = np.linalg.norm(n, axis=2, keepdims=True)
+    rad = rel / np.maximum(np.linalg.norm(rel, axis=2, keepdims=True), 1e-9)
+    n = np.where(nn > 1e-9, n / np.maximum(nn, 1e-12), rad)
+    return n
+
+
 A_FINE = np.linspace(0, 2 * pi, 96, endpoint=False)  # для тени: терминатор без ступенек
 
 
@@ -216,21 +358,24 @@ def project_chain(chain, cam, ang=None):
     uv, d, k = cam.project(P)
     C = np.stack([s.c for s in chain])
     c2, cd, ck = cam.project(C)
-    # Нормали с учётом сужения: конус наклоняет нормаль к оси.
-    n_list = []
-    for i, s in enumerate(chain):
-        n = s.normal_plane(A)
-        a = chain[max(0, i - 1)]
-        b = chain[min(S - 1, i + 1)]
-        ax = b.c - a.c
-        L = np.linalg.norm(ax)
-        if L > 1e-6:
-            ax = ax / L
-            dr = (b.r - a.r) / L
-            n = n - ax * dr
-            n = n / np.linalg.norm(n, axis=-1, keepdims=True)
-        n_list.append(n)
-    n3 = np.stack(n_list)
+    if is_free(chain):
+        n3 = mesh_normals(P)
+    else:
+        # Нормали с учётом сужения: конус наклоняет нормаль к оси.
+        n_list = []
+        for i, s in enumerate(chain):
+            n = s.normal_plane(A)
+            a = chain[max(0, i - 1)]
+            b = chain[min(S - 1, i + 1)]
+            ax = b.c - a.c
+            L = np.linalg.norm(ax)
+            if L > 1e-6:
+                ax = ax / L
+                dr = (b.r - a.r) / L
+                n = n - ax * dr
+                n = n / np.linalg.norm(n, axis=-1, keepdims=True)
+            n_list.append(n)
+        n3 = np.stack(n_list)
     view = cam.view_dir(P)
     facing = np.einsum("snk,snk->sn", n3, view) < 0
     return ChainProj(uv, d, n3, P, c2, cd, ck, facing)

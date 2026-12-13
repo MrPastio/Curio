@@ -12,7 +12,7 @@ import numpy as np
 
 from .geom import X, Y, Z, unit, v3
 from .look import Mat, brush_line, surface_line
-from .volume import Section, Surface, densify
+from .volume import FreeSection, Section, Surface, densify
 
 LINEN = Mat("f1e2c6", "d8c09c", "b0926e", "765a46", "382a22", bounce="e0c8a0", sheen="fff6e4", gloss=0.08, wrap=0.12, name="linen")
 WOOD = Mat("b88a5c", "93663f", "6c472d", "44291c", "20130e", bounce="a57a50", sheen="e8c49a", gloss=0.1, wrap=0.1, name="wood")
@@ -165,3 +165,140 @@ class Cup(Prop):
         dz = np.abs(q[:, 2] - self.h / 2) - self.h / 2
         d = np.stack([dr, dz], 1)
         return np.linalg.norm(np.maximum(d, 0), axis=1) + np.minimum(d.max(axis=1), 0)
+
+
+GRAPHITE = Mat("4e5160", "363846", "252632", "171720", "0b0b10", bounce="3c4152", sheen="b9c4dc", gloss=0.45, wrap=0.08, name="graphite")
+
+
+def _rounded_rect(a, b, r, K):
+    """K точек по контуру прямоугольника с полуосями a, b и радиусом скругления r, равномерно по длине.
+    Начало — середина стороны +x, обход против часовой (+x → +z): у всех сечений одна «нить»."""
+    r = float(min(r, a, b))
+    sx, sz = a - r, b - r
+    segs = [("l", (a, 0), (a, sz)), ("c", (sx, sz), 0.0), ("l", (sx, b), (-sx, b)), ("c", (-sx, sz), np.pi / 2),
+            ("l", (-a, sz), (-a, -sz)), ("c", (-sx, -sz), np.pi), ("l", (-sx, -b), (sx, -b)), ("c", (sx, -sz), 1.5 * np.pi),
+            ("l", (a, -sz), (a, 0))]
+    lens = [np.hypot(q[2][0] - q[1][0], q[2][1] - q[1][1]) if q[0] == "l" else r * np.pi / 2 for q in segs]
+    edges = np.concatenate([[0], np.cumsum(lens)])
+    out = []
+    for s in np.arange(K) * edges[-1] / K:
+        i = min(int(np.searchsorted(edges, s, side="right")) - 1, len(segs) - 1)
+        u = (s - edges[i]) / max(lens[i], 1e-9)
+        kind, p0, p1 = segs[i]
+        if kind == "l":
+            out.append((p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u))
+        else:
+            ang = p1 + u * np.pi / 2
+            out.append((p0[0] + r * np.cos(ang), p0[1] + r * np.sin(ang)))
+    return np.array(out)
+
+
+@dataclass
+class Phone(Prop):
+    """Телефон: плоский брусок со скруглёнными углами и рёбрами. at — центр; оси предмета: x — ширина,
+    y — длина (верх экрана к +y), z — нормаль экрана.
+
+    screen — картинка экрана в формате brush.Leaf.px (BGRA с предумноженной альфой) или None, если
+    экран погас. Её кладёт на стекло рисунок поверхности (decor) в перспективе камеры и только в видимой
+    части: палец над экраном закрывает её сам. Пальцы ложатся по sdf (Hand.grasp), точка на стекле —
+    screen_point(u, v), u и v от 0 до 1 от левого верхнего угла экрана."""
+
+    w: float = 7.2
+    l: float = 15.0
+    d: float = 0.82
+    corner: float = 0.95  # радиус углов в плане, см
+    edge: float = 0.34  # радиус рёбер в разрезе
+    bezel: float = 0.22  # рамка вокруг экрана
+    mat: Mat = GRAPHITE
+    screen: object = None
+    glass: str = "07090f"  # погасшее стекло
+
+    def _half_w(self, y):
+        a, rc = self.w / 2, self.corner
+        e = abs(y) - (self.l / 2 - rc)
+        return a if e <= 0 else a - rc + np.sqrt(max(rc * rc - e * e, 0.0))
+
+    def surfaces(self):
+        R = np.asarray(self.R, float)
+        half, rc = self.l / 2, self.corner
+        ends = half - rc + rc * np.sin(np.linspace(0, np.pi / 2, 8))
+        ys = np.concatenate([-ends[::-1], np.linspace(-(half - rc), half - rc, 5)[1:-1], ends])
+        K = 44
+        chain = []
+        for y in ys:
+            a = self._half_w(y)
+            # У самого торца ребро скругляется сильнее: брусок не обрывается острой гранью.
+            b = self.d / 2 * (1.0 if abs(y) < half - 0.01 else 0.96)
+            P = _rounded_rect(a, b, self.edge, K)
+            pts = np.array([self.to((x, y, z)) for x, z in P])
+            chain.append(FreeSection(pts, self.to((0, y, 0)), R @ X * a, R @ Z * b))
+        # Торцы — плоские крышки: последнее кольцо стягивается в точку на той же высоте.
+        for k, y in ((0, -half), (-1, half)):
+            c = self.to((0, y, 0))
+            cap = FreeSection(np.repeat(c[None], K, 0) + (chain[k].pts - c) * 0.02, c, R @ X * 0.05, R @ Z * 0.02)
+            if k == 0:
+                chain.insert(0, cap)
+            else:
+                chain.append(cap)
+        return [Surface(self.name, [chain], self.mat, self.name, streak=False, decor=[self._glass],
+                        shade_blur=0.3)]
+
+    def screen_quad(self):
+        """Углы стекла в мире: левый верх, правый верх, правый низ, левый низ."""
+        a = self.w / 2 - self.bezel
+        b = self.l / 2 - self.bezel
+        z = self.d / 2 + 0.02
+        return np.array([self.to(q) for q in ((-a, b, z), (a, b, z), (a, -b, z), (-a, -b, z))])
+
+    def screen_point(self, u, v):
+        q = self.screen_quad()
+        top = q[0] + (q[1] - q[0]) * u
+        bottom = q[3] + (q[2] - q[3]) * u
+        return top + (bottom - top) * v
+
+    def _glass(self, leaf, p, cam, light):
+        import cv2
+
+        from ..brush import Leaf
+
+        normal = np.asarray(self.R, float) @ Z
+        if float(-np.dot(normal, cam.view_dir(v3(self.at)[None])[0])) <= 0.02:
+            return  # экран отвёрнут от камеры
+        dst = cam.xy(self.screen_quad()).astype(np.float32)
+        x0, y0 = np.floor(dst.min(0)).astype(int) - 2
+        x1, y1 = np.ceil(dst.max(0)).astype(int) + 2
+        H, W = leaf.px.shape[:2]
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
+        if x1 <= x0 or y1 <= y0:
+            return
+        k = float(cam.scale_at(v3(self.at)))
+        r = self.corner * 0.75 * k
+        glass = Leaf(x1 - x0, y1 - y0)
+        corners = dst - (x0, y0)
+        glass.shape([tuple(c) for c in corners], self.glass)
+        if self.screen is not None:
+            img = self.screen
+            h, w = img.shape[:2]
+            src = np.float32([(0, 0), (w, 0), (w, h), (0, h)])
+            M = cv2.getPerspectiveTransform(src, corners.astype(np.float32))
+            warped = cv2.warpPerspective(img, M, (x1 - x0, y1 - y0), flags=cv2.INTER_AREA if k < 30 else cv2.INTER_LINEAR)
+            glass.px[:] = warped
+            glass.s.mark_dirty()
+        # Скругление стекла: углы экрана повторяют углы корпуса.
+        mask = np.zeros(glass.px.shape[:2], np.uint8)
+        pts = np.round(corners).astype(np.int32)
+        cv2.fillConvexPoly(mask, pts, 255, cv2.LINE_AA)
+        if r > 2:
+            ero = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(r) | 1, int(r) | 1)))
+            mask = cv2.dilate(ero, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(r) | 1, int(r) | 1)))
+        glass.px[:] = (glass.px.astype(np.uint16) * mask[:, :, None] // 255).astype(np.uint8)
+        glass.s.mark_dirty()
+        leaf.stamp(glass, x0, y0)
+        # Блик стекла от ключевого света — тонкая косая полоса, гаснет на ярком экране.
+        if self.screen is None:
+            mid = cam.xy(self.screen_point(0.3, 0.25)[None])[0]
+            leaf.glow(*mid, 0.9 * k * self.w, 0.12 * k * self.w, self.mat.sheen, 0.12, -0.6)
+
+    def sdf(self, P):
+        q = np.abs(self.local(P)) - np.array([self.w / 2 - self.edge, self.l / 2 - self.edge, self.d / 2 - self.edge])
+        return np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(axis=1), 0) - self.edge

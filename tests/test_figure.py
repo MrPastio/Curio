@@ -127,11 +127,72 @@ class Cloth(unittest.TestCase):
         f = self.fig()
         sk = f.solve(RG.sit(f.rig, 45))
         sk_surf = [s for s in f.surfaces(sk) if s.name == "baba.skirt"][0]
-        hem = sk_surf.chains[0][-1].c
+        hem = sk_surf.chains[0][-1].points()
+        front = hem[np.argmax(hem[:, 1])]
         knees = (sk.p["knee.r"] + sk.p["knee.l"]) / 2
-        # у сидящей подол впереди таза, у колен и ниже них (ткань падает с колен)
-        self.assertGreater(hem[1] - sk.p["pelvis"][1], 0.5 * (knees[1] - sk.p["pelvis"][1]))
-        self.assertLess(hem[2], knees[2])
+        # у сидящей ткань ложится на колени и падает с них: передний край подола впереди колен и ниже них
+        self.assertGreater(front[1], knees[1])
+        self.assertLess(front[2], knees[2])
+
+
+    def test_layers_outer_wins(self):
+        """При касании закрывает вещь, надетая позже: юбка поверх голенищ, а не наоборот."""
+        f = self.fig()
+        surfs = {s.name: s for s in f.surfaces(f.solve(RG.stand(f.rig)))}
+        skirt, boot = surfs["baba.skirt"], surfs["baba.v.r"]
+        self.assertGreater(skirt.over_margin(boot), boot.over_margin(skirt))
+        self.assertGreater(surfs["baba.k"].over_margin(surfs["baba.sweater.body"]), 0.0)
+        self.assertEqual(surfs["baba.sweater.body"].over_margin(surfs["baba.k"]), 0.0)
+
+    def test_kerchief_edge_smooth(self):
+        """Край платка вокруг лица — ровная кривая через узлы сетки, без ступенек по рядам."""
+        f = self.fig()
+        f.surfaces(f.solve(RG.stand(f.rig)))
+        k = next(g for g in f.garments if isinstance(g, C.Kerchief))
+        P = f.last_dress.pieces["k"]["head"]
+        open_ = np.linalg.norm(P[:, 0] - P[:, k.KA - 1], axis=1) > 1.0  # ряды с вырезом для лица
+        i0 = int(np.argmax(open_))
+        for col in (0, k.KA - 1):
+            e = P[i0:, col]
+            seg = np.linalg.norm(np.diff(e, axis=0), axis=1)
+            bend = np.linalg.norm(e[2:] - 2 * e[1:-1] + e[:-2], axis=1)
+            self.assertLess(float(np.max(bend / np.maximum(seg[1:], 1e-6))), 1.2)
+
+    def test_sleeve_rests_on_torso(self):
+        """Ниже подмышки рукав лежит на стане, а не тонет в нём (стан не просвечивает сквозь рукав)."""
+        f = self.fig()
+        f.surfaces(f.solve(RG.stand(f.rig)))
+        ctx = f.last_dress
+        body = next(t for t in ctx.tubes["sweater"] if t.name == "sweater.body")
+        for n in RG.SIDES:
+            P = ctx.pieces["sweater"][f"sleeve_up.{n}"]
+            low = P[len(P) // 2:]  # нижняя половина плеча рукава
+            pen, _ = body.depth(low.reshape(-1, 3))
+            # там, где рука прижата к боку, обе ткани сжаты до тела: допускается толщина ткани
+            self.assertLess(float(pen.max()), 1.0)
+
+    def test_cloth_inertia_deterministic_and_smooth(self):
+        """Инерция подола зависит только от времени (кадры можно считать в любом порядке) и плавная."""
+        from curio.figure import fabric as F
+
+        f = self.fig()
+        base = RG.stand(f.rig)
+
+        def pose(t):
+            p = RG.stand(f.rig, at=(0, 0), heading=40 * np.sin(2.4 * t))
+            return f.solve(p)
+
+        h = F.History(pose, key="test.turn", t0=0.0)
+        hem = []
+        for t in (1.0, 1.02, 1.04, 1.06, 1.0):
+            f.surfaces(pose(t), t=t, history=h)
+            hem.append(f.last_dress.pieces["skirt"]["skirt"][-1].mean(axis=0))
+        np.testing.assert_allclose(hem[0], hem[-1], atol=1e-9)
+        d1 = np.linalg.norm(np.diff(hem[:4], axis=0), axis=1)
+        self.assertLess(float(d1.max()), 2.0)
+        rest = f.last_dress.rest[("skirt", "skirt")]
+        self.assertGreater(float(np.abs(f.last_dress.pieces["skirt"]["skirt"] - rest).max()), 0.0)
+        del base
 
 
 class Grasp(unittest.TestCase):
