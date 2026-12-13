@@ -33,6 +33,7 @@ import multiprocessing as mp
 import numpy as np
 import cv2
 
+from . import _native
 from .post import to_bgr8
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -68,6 +69,7 @@ def _init(fn):
     global _FN
     _FN = fn
     cv2.setNumThreads(1)
+    _native.set_threads(1)      # кадры и так считаются в нескольких процессах
 
 
 def _write(path, img):
@@ -114,8 +116,8 @@ def pick_workers(per_frame, want=None, budget=None):
 
 def code_key(fn):
     """Хэш кода сцены: все .py пакета, где лежит функция кадра (film.city.scene → film/), и сам curio.
-    Поменялся код — кадры считаются заново."""
-    files = {os.path.join(_HERE, f) for f in os.listdir(_HERE) if f.endswith('.py')}
+    Поменялся код (в том числе собранный curio._native) — кадры считаются заново."""
+    files = {os.path.join(_HERE, f) for f in os.listdir(_HERE) if f.endswith('.py') or f.startswith('_native')}
     obj = fn.__self__ if inspect.ismethod(fn) else fn
     modname = getattr(obj, '__module__', None) or type(obj).__module__
     mod = sys.modules.get(modname)

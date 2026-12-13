@@ -1,0 +1,16 @@
+[package]
+name = "curio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "curio"
+path = "src/main.rs"
+
+[dependencies]
+curio.workspace = true
+anyhow.workspace = true
+clap.workspace = true

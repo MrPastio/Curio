@@ -1,0 +1,16 @@
+[package]
+name = "curio-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+curio.workspace = true
+numpy.workspace = true
+pyo3.workspace = true

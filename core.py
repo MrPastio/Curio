@@ -6,6 +6,8 @@ import math
 import numpy as np
 import cv2
 
+from . import _native
+
 
 # ---------------------------------------------------------------- цвет
 def rgb(h):
@@ -202,7 +204,7 @@ def flatten(base_rgb, lay):
 
 
 def blur(img, sigma):
+    """Размытие по Гауссу (ядро int(3σ)·2+1, край продолжается последним пикселем); σ ≤ 0,3 — без размытия."""
     if sigma <= 0.3:
         return img
-    k = int(sigma * 3) * 2 + 1
-    return cv2.GaussianBlur(img, (k, k), sigma, borderType=cv2.BORDER_REPLICATE)
+    return _native.blur(img, float(sigma))

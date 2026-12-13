@@ -1,0 +1,17 @@
+[package]
+name = "curio"
+description = "Engine for hand-drawn 2D animation: ink brushes, engraving, lit cels, sound synthesis, rendering and film assembly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cairo-rs.workspace = true
+png.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

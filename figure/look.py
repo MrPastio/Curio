@@ -16,6 +16,7 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
+from .. import _native
 from ..brush import grad, rgb
 from ..ink import stroke_poly
 from .geom import unit, v3
@@ -280,14 +281,12 @@ def _shading(leaf, p, cam, light, L3, l2, k):
     if ok.any() and p.surf.shade_blur > 0:
         # Нормали усредняются по окну ~shade_blur: терминатор идёт по общей форме вещи,
         # а мелкий рельеф (секции пуховика) остаётся швами и бликами, не пятнами тени.
-        import cv2
-
         k_px = float(cam.scale_at(np.mean([s.c for s in p.surf.sections()], axis=0)))
         sig = p.surf.shade_blur * k_px / step
         if sig > 0.5:
             w = ok.astype(np.float32)
-            nb = cv2.GaussianBlur((nrm * w[..., None]).astype(np.float32), (0, 0), sig)
-            wb = cv2.GaussianBlur(w, (0, 0), sig)
+            nb = _native.gaussian_blur((nrm * w[..., None]).astype(np.float32), sig)
+            wb = _native.gaussian_blur(w, sig)
             nrm = nb / np.maximum(wb[..., None], 1e-6)
             nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-9)
     if ok.any():
