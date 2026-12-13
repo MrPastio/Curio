@@ -13,6 +13,7 @@ use curio::img::{self, Border};
 use curio::raster;
 use curio::rng::Rng;
 
+mod audio_py;
 mod conv;
 mod fabric_py;
 mod hand_py;
@@ -184,6 +185,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resize, m)?)?;
     m.add_function(wrap_pyfunction!(nearest_valid, m)?)?;
     m.add_class::<PyRng>()?;
+    audio_py::register(m)?;
     fabric_py::register(m)?;
     hand_py::register(m)?;
     ink_py::register(m)?;

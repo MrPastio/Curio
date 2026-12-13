@@ -36,6 +36,8 @@ import wave
 import numpy as np
 import cv2
 
+from . import _native
+
 SR = 48000
 
 
@@ -151,14 +153,8 @@ def bandpass(x, lo, hi, order=2, sr=SR):
 def convolve(x, ir):
     """Свёртка через FFT; длина результата — len(x) + len(ir) − 1. x и ir — моно или стерео."""
     x, ir = np.asarray(x, np.float64), np.asarray(ir, np.float64)
-    n = x.shape[0] + ir.shape[0] - 1
-    m = 1 << int(math.ceil(math.log2(n)))
-    X = np.fft.rfft(x, m, axis=0)
-    I = np.fft.rfft(ir, m, axis=0)
-    if X.ndim != I.ndim:
-        X = X[:, None] if X.ndim == 1 else X
-        I = I[:, None] if I.ndim == 1 else I
-    return np.fft.irfft(X * I, m, axis=0)[:n]
+    y = _native.audio_convolve(_stereo(x), _stereo(ir))
+    return y[:, 0] if x.ndim == ir.ndim == 1 else y
 
 
 def room(x, rt60=1.8, mix=0.25, seed=0, lo=150, hi=4000, predelay=0.02, width=1.0, sr=SR):
@@ -208,18 +204,6 @@ def _kweight(sr):
     return shelf, hp
 
 
-def _kfilter(x, sr):
-    (b1, a1), (b2, a2) = _kweight(sr)
-
-    def resp(f):
-        z = np.exp(-2j * np.pi * f / sr)
-        H = 1.0
-        for b, a in ((b1, a1), (b2, a2)):
-            H = H * (b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)
-        return H
-    return _apply(x, resp, sr, pad=0.5)
-
-
 def _stereo(x):
     x = np.asarray(x, np.float64)
     return x[:, None] if x.ndim == 1 else x
@@ -227,14 +211,7 @@ def _stereo(x):
 
 def _blocks(x, sr, win, hop):
     """Средний квадрат K-взвешенного сигнала по блокам, сумма по каналам."""
-    y = _kfilter(_stereo(x), sr)
-    p = (y ** 2).sum(1)
-    c = np.concatenate([[0.0], np.cumsum(p)])
-    W, Hp = int(win * sr), int(hop * sr)
-    if len(p) < W:
-        return np.array([c[-1] / max(1, len(p))]) if len(p) else np.array([0.0])
-    starts = np.arange(0, len(p) - W + 1, Hp)
-    return (c[starts + W] - c[starts]) / W
+    return _native.audio_blocks(_stereo(x), _kweight(sr), int(win * sr), int(hop * sr))
 
 
 def _lufs(z):
@@ -268,14 +245,8 @@ def limit(x, ceiling_db=-1.0, window=0.005, sr=SR):
     что пик никогда не превышает потолок (минимум по окну, потом среднее по тому же окну)."""
     x = _stereo(x)
     c = 10 ** (ceiling_db / 20)
-    a = np.abs(x).max(1)
-    g = np.minimum(1.0, c / np.maximum(a, 1e-12))
-    if g.min() >= 1.0:
-        return x
     k = max(3, int(window * sr) | 1)
-    gm = cv2.erode(g[None], np.ones((1, k), np.uint8), borderType=cv2.BORDER_REPLICATE)   # float64: без перелёта
-    gs = cv2.blur(gm, (k, 1), borderType=cv2.BORDER_REPLICATE)[0]
-    return x * np.minimum(gs, g)[:, None]
+    return _native.audio_limit(x, c, k // 2)
 
 
 # ---------------------------------------------------------------- дорожка
@@ -437,16 +408,14 @@ def onsets(x, sr=SR, hop=256, sens=1.0, min_gap=0.05, mask=0.25):
     """Моменты ударов (начала звуков), секунды: спектральный поток с адаптивным порогом.
     sens > 1 — чувствительнее. Вторичные всплески внутри звука (хруст зёрен после удара шага) отбрасываются:
     пик в пределах mask секунд после вдвое более сильного не считается новым ударом."""
-    S = np.log1p(_stft(x, 1024, hop) * 100)
-    flux = np.maximum(S[1:] - S[:-1], 0).sum(1)
-    flux = np.concatenate([[0.0], flux])
+    flux = _native.audio_flux(_mono(x), hop)
     if flux.max() <= 0:
         return []
     k = max(3, int(0.15 * sr / hop) | 1)
     med = cv2.medianBlur(np.clip(flux / flux.max() * 255, 0, 255).astype(np.uint8)[None], min(255, k))[0]
     thr = med.astype(np.float64) / 255 * flux.max() * 1.3 + flux.mean() * 1.2 / sens
     gap = int(min_gap * sr / hop)
-    end = (len(_mono(x)) / sr) - 0.02
+    end = len(x) / sr - 0.02
     peaks, last = [], -gap
     for i in range(1, len(flux) - 1):
         if flux[i] > thr[i] and flux[i] >= flux[i - 1] and flux[i] >= flux[i + 1] and i - last >= gap:
