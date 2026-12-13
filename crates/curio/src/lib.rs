@@ -11,6 +11,7 @@ pub mod np;
 pub mod paint;
 pub mod par;
 pub mod post;
+pub mod qc;
 pub mod raster;
 pub mod rng;
 pub mod warp;

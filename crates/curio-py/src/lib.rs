@@ -18,6 +18,7 @@ mod ink_py;
 mod leaf_py;
 mod paint_py;
 mod post_py;
+mod qc_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
 pub(crate) fn border_of(name: &str) -> PyResult<Border> {
@@ -184,5 +185,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     leaf_py::register(m)?;
     post_py::register(m)?;
     paint_py::register(m)?;
+    qc_py::register(m)?;
     Ok(())
 }

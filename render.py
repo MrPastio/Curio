@@ -73,10 +73,7 @@ def _init(fn):
 
 
 def _write(path, img):
-    tmp = path[:-4] + '.part.png'
-    if not cv2.imwrite(tmp, as_bgr8(img), [cv2.IMWRITE_PNG_COMPRESSION, 1]):
-        raise OSError(f'не записался кадр {path}')
-    os.replace(tmp, path)
+    _native.write_png(path, as_bgr8(img), fast=True)      # через .part.png и переименование
 
 
 def _one(args):
@@ -144,8 +141,7 @@ def code_key(fn):
 def still(shot, t, path, res=0.5):
     fn = frame_fn(shot, res)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    if not cv2.imwrite(path, as_bgr8(fn(t))):
-        raise OSError(f'не записался кадр {path}')
+    _native.write_png(path, as_bgr8(fn(t)))
     return path
 
 
