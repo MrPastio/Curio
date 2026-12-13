@@ -72,6 +72,74 @@ pub fn mask(polys: &[Vec<Pt>], pad: f64, even_odd: bool, fw: usize, fh: usize) -
     Ok(Some(Mask { a, w, h, x0, y0 }))
 }
 
+/// Радиус ядра `blur` в пикселях (0 — размытия нет).
+fn blur_radius(sigma: f64) -> i64 {
+    if sigma <= 0.3 { 0 } else { (sigma * 3.0) as i64 + 1 }
+}
+
+/// `curio.engrave.raster`: многоугольники (мир) → маска 0..1 всего кадра `fw × fh` (масштаб `res`,
+/// растушёвка `soft` в мировых единицах). Рисуется и размывается только рамка вокруг фигуры с
+/// запасом на ядро размытия — вне неё маска нулевая.
+pub fn raster(polys: &[Vec<Pt>], res: f64, fw: usize, fh: usize, soft: f64, even_odd: bool) -> Result<Vec<f32>, cairo::Error> {
+    let mut out = vec![0f32; fw * fh];
+    let ps: Vec<&Vec<Pt>> = polys.iter().filter(|p| p.len() >= 3).collect();
+    if ps.is_empty() {
+        return Ok(out);
+    }
+    let (mut minx, mut miny, mut maxx, mut maxy) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in ps.iter().flat_map(|p| p.iter()) {
+        let (x, y) = (p[0] * res, p[1] * res);
+        minx = minx.min(x);
+        miny = miny.min(y);
+        maxx = maxx.max(x);
+        maxy = maxy.max(y);
+    }
+    let sig = if soft > 0.0 { soft * res } else { 0.0 };
+    let pad = 2 + 2 * blur_radius(sig);
+    let x0 = (minx.floor() as i64 - pad).max(0);
+    let y0 = (miny.floor() as i64 - pad).max(0);
+    let x1 = (maxx.ceil() as i64 + pad + 1).min(fw as i64);
+    let y1 = (maxy.ceil() as i64 + pad + 1).min(fh as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(out);
+    }
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut surf = ImageSurface::create(Format::A8, w as i32, h as i32)?;
+    {
+        let cr = Context::new(&surf)?;
+        cr.set_antialias(Antialias::Good);
+        cr.set_fill_rule(if even_odd { FillRule::EvenOdd } else { FillRule::Winding });
+        cr.translate(-(x0 as f64), -(y0 as f64));
+        cr.scale(res, res);
+        for p in &ps {
+            cr.move_to(p[0][0], p[0][1]);
+            for q in &p[1..] {
+                cr.line_to(q[0], q[1]);
+            }
+            cr.close_path();
+        }
+        cr.fill()?;
+    }
+    surf.flush();
+    let stride = surf.stride() as usize;
+    let data = surf.data().map_err(|_| cairo::Error::SurfaceFinished)?;
+    let mut a = vec![0f32; w * h];
+    for (r, row) in a.chunks_exact_mut(w).enumerate() {
+        for (v, &b) in row.iter_mut().zip(&data[r * stride..r * stride + w]) {
+            *v = b as f32 / 255.0;
+        }
+    }
+    drop(data);
+    if sig > 0.0 {
+        a = img::blur(&a, w, h, 1, sig);
+    }
+    for r in 0..h {
+        let o = (y0 as usize + r) * fw + x0 as usize;
+        out[o..o + w].copy_from_slice(&a[r * w..(r + 1) * w]);
+    }
+    Ok(out)
+}
+
 /// Свет сцены: направление (единичное), ключевой и окружающий цвет — float32, как `paint.Light`.
 #[derive(Clone, Copy, Debug)]
 pub struct Light {

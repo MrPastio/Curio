@@ -19,6 +19,15 @@ fn mask<'py>(py: Python<'py>, polys: &Bound<'py, PyList>, pad: f64, even_odd: bo
     Ok(m.map(|m| (plane_out(py, m.h, m.w, m.a), m.x0, m.y0)))
 }
 
+/// Маска 0..1 всего кадра fw × fh из многоугольников (мир) при масштабе res и растушёвке soft.
+#[pyfunction]
+#[pyo3(signature = (polys, res, fw, fh, soft=0.0, even_odd=false))]
+fn raster<'py>(py: Python<'py>, polys: &Bound<'py, PyList>, res: f64, fw: usize, fh: usize, soft: f64, even_odd: bool) -> PyResult<Bound<'py, PyAny>> {
+    let ps = polys.iter().map(|p| read_pts(&p)).collect::<PyResult<Vec<_>>>()?;
+    let out = py.detach(|| paint::raster(&ps, res, fw, fh, soft, even_odd)).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(plane_out(py, fh, fw, out))
+}
+
 /// Цвет объёмного света h × w × 3 для маски m.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -107,6 +116,7 @@ fn sobel<'py>(py: Python<'py>, img: PyReadonlyArray2<'py, f32>) -> PyResult<(Bou
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mask, m)?)?;
+    m.add_function(wrap_pyfunction!(raster, m)?)?;
     m.add_function(wrap_pyfunction!(lightmap, m)?)?;
     m.add_function(wrap_pyfunction!(composite, m)?)?;
     m.add_function(wrap_pyfunction!(filter2d, m)?)?;

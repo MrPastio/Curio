@@ -25,10 +25,9 @@
 import math
 
 import numpy as np
-import cv2
-import cairocffi as cairo
 
-from .core import fbm, blur, rgb
+from . import _native
+from .core import fbm, rgb
 from .paint import Painter, Cam
 from . import post
 
@@ -44,10 +43,6 @@ def line_tex(seed):
 
 
 # ---------------------------------------------------------------- маски
-def _blur_radius(sigma):
-    """Радиус ядра core.blur в пикселях (0 — размытия нет)."""
-    return 0 if sigma <= 0.3 else int(sigma * 3) + 1
-
 
 def raster(polys, res, W, H, soft=0.0, even_odd=False):
     """Многоугольники (мир) → маска 0..1 кадра.
@@ -55,39 +50,7 @@ def raster(polys, res, W, H, soft=0.0, even_odd=False):
     Рисуется и размывается только рамка вокруг фигуры с запасом на ядро размытия: вне её маска
     нулевая, поэтому результат тот же, что у растра во весь кадр, до бита (проверено тестом),
     а мелкая фигура обходится в доли миллисекунды вместо полного кадра."""
-    ps = [np.asarray(p, np.float64) for p in polys]
-    ps = [p for p in ps if len(p) >= 3]
-    out = np.zeros((H, W), np.float32)
-    if not ps:
-        return out
-    allp = np.vstack(ps) * res
-    sig = soft * res if soft > 0 else 0.0
-    pad = 2 + 2 * _blur_radius(sig)
-    x0 = max(0, int(math.floor(allp[:, 0].min())) - pad)
-    y0 = max(0, int(math.floor(allp[:, 1].min())) - pad)
-    x1 = min(W, int(math.ceil(allp[:, 0].max())) + pad + 1)
-    y1 = min(H, int(math.ceil(allp[:, 1].max())) + pad + 1)
-    if x1 <= x0 or y1 <= y0:
-        return out
-    w, h = x1 - x0, y1 - y0
-    surf = cairo.ImageSurface(cairo.FORMAT_A8, w, h)
-    cr = cairo.Context(surf)
-    cr.set_antialias(cairo.ANTIALIAS_GOOD)
-    cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD if even_odd else cairo.FILL_RULE_WINDING)
-    cr.translate(-x0, -y0)
-    cr.scale(res, res)
-    for p in ps:
-        cr.move_to(*p[0])
-        for q in p[1:]:
-            cr.line_to(*q)
-        cr.close_path()
-    cr.fill()
-    surf.flush()
-    a = np.frombuffer(surf.get_data(), np.uint8).reshape(h, surf.get_stride())[:, :w].astype(np.float32) / 255.
-    if sig > 0:
-        a = blur(a, sig)
-    out[y0:y1, x0:x1] = a
-    return out
+    return _native.raster([np.asarray(p, np.float64) for p in polys], res, W, H, soft, even_odd)
 
 
 def shift(M, dx, dy):
@@ -205,8 +168,7 @@ class Plate:
         xs = np.arange(sl[1].start, sl[1].stop, dtype=np.float32) - np.float32(at[0] * self.res)
         ys = np.arange(sl[0].start, sl[0].stop, dtype=np.float32) - np.float32(at[1] * self.res)
         MX, MY = np.meshgrid(xs, ys)
-        return tuple(cv2.remap(w, MX, MY, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                     for w in (self.wob, self.wob2))
+        return tuple(_native.remap(w, MX, MY, 'reflect101') for w in (self.wob, self.wob2))
 
     def hatch(self, cover, tone, flow, pitch, *, wob=0.22, rough=0.05, brk=0.24, brk_len=60.0, seed=0, lo=0.0,
               hi=1.0, gamma=1.0, at=(0.0, 0.0)):
@@ -227,8 +189,7 @@ class Plate:
         T = line_tex(seed % 7)
         mx = (psi * (8.0 / brk_len) + k * 61.7 + self.sheet * 23.3 + seed * 131) % TEX
         my = (k * 17.3 + seed * 7.1) % TEX
-        n = cv2.remap(T, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LINEAR,
-                      borderMode=cv2.BORDER_WRAP)
+        n = _native.remap(T, mx.astype(np.float32), my.astype(np.float32), 'wrap')
         t = tone[sl] if isinstance(tone, np.ndarray) else np.float32(tone)
         tt = np.clip(t + brk * (n - 0.5), 0, 1)
         w = np.clip(1 - tt, lo, hi)
@@ -278,7 +239,7 @@ def print_sheet(ink, blocks, res, *, paper='#ECE2CA', ink_col='#141519', margin=
     en = (fbm(H, W, 40 * k + 1, octaves=2, seed=seed + 13) - 0.5) * 2.2 * k
     edge = np.minimum.reduce([xx - m, W - 1 - m - xx, yy - m, H - 1 - m - yy]) + en
     inner = np.clip(edge + 0.5, 0, 1)
-    wood = cv2.resize(fbm(H, max(8, W // 12), 3 * k + 1, octaves=3, seed=seed + 14), (W, H))   # волокно доски — вдоль
+    wood = _native.resize(fbm(H, max(8, W // 12), 3 * k + 1, octaves=3, seed=seed + 14), W, H, 'linear')   # волокно доски — вдоль
     for i, (mask, col, (dx, dy)) in enumerate(blocks):
         j = np.random.default_rng(seed * 31 + sheet * 7 + i)
         ox = int(round((dx + reg * j.uniform(-0.6, 0.6)) * k))
