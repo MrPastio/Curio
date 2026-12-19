@@ -397,6 +397,39 @@ impl Leaf {
         Ok(())
     }
 
+    /// Замкнутые кольца из одного массива точек: кольцо `i` — точки `starts[i]..starts[i + 1]`
+    /// (последнее — до конца). Кольца короче двух точек пропускаются.
+    pub fn trace_rings(&self, xy: &[Pt], starts: &[usize]) {
+        for (i, &s) in starts.iter().enumerate() {
+            let e = starts.get(i + 1).copied().unwrap_or(xy.len()).min(xy.len());
+            if s >= e {
+                continue;
+            }
+            self.trace_pts(&xy[s..e]);
+            self.cr.close_path();
+        }
+    }
+
+    /// Залить кольца (многоугольники с дырами) одним путём: `even_odd` — правило чёт-нечет.
+    pub fn fill_rings(&self, xy: &[Pt], starts: &[usize], col: &Paint, a: f64, even_odd: bool) -> Result<(), LeafError> {
+        self.cr.save()?;
+        self.cr.set_fill_rule(if even_odd { FillRule::EvenOdd } else { FillRule::Winding });
+        self.trace_rings(xy, starts);
+        let r = self.pigment(col, a).and_then(|_| self.cr.fill().map_err(LeafError::from));
+        self.cr.restore()?;
+        r
+    }
+
+    /// Ограничить рисование кольцами (чёт-нечет) до `pop`.
+    pub fn clip_rings(&self, xy: &[Pt], starts: &[usize]) -> Result<(), LeafError> {
+        self.cr.save()?;
+        self.cr.set_fill_rule(FillRule::EvenOdd);
+        self.trace_rings(xy, starts);
+        self.cr.clip();
+        self.cr.set_fill_rule(FillRule::Winding);
+        Ok(())
+    }
+
     /// Сглаживание и правило заливки (для масок).
     pub fn set_fill(&self, even_odd: bool) {
         self.cr.set_antialias(Antialias::Good);

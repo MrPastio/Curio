@@ -6,21 +6,18 @@
 тень, линия) и цвета рефлекса/контрового. Свет Light — направления в мире (на источник).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-import cairocffi as cr
 import numpy as np
 import shapely
 from shapely import affinity
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from .. import _native
-from ..brush import grad, rgb
-from ..ink import stroke_poly
+from ..brush import _paint, grad
 from .geom import unit, v3
-from .volume import A_FINE, densify, project_chain
 
 
 @dataclass(frozen=True)
@@ -67,33 +64,33 @@ SKIN_NIGHT = Mat("efe0dc", "c9a7b4", "8a6c8e", "45365c", "1d1830", bounce="8ea4c
 SKIN_OLD = Mat("f4c39b", "d58c66", "a05544", "5d2a33", "36161f", bounce="b9735f", sheen="ffe9cf", wrap=0.18, name="skin")
 
 
-def trace(ctx, geom):
-    """Путь Cairo из геометрии shapely (с дырами — правило чёт-нечет)."""
+def rings(geom):
+    """Кольца многоугольников геометрии shapely одним массивом: точки (n, 2) и начало каждого
+    кольца. Линии и точки внутри коллекций пропускаются."""
     if geom is None or geom.is_empty:
-        return
-    if isinstance(geom, Polygon):
-        for ring in [geom.exterior, *geom.interiors]:
-            xy = np.asarray(ring.coords)
-            ctx.move_to(*xy[0])
-            for p in xy[1:]:
-                ctx.line_to(*p)
-            ctx.close_path()
-    elif hasattr(geom, "geoms"):
-        for g in geom.geoms:
-            if isinstance(g, (Polygon, MultiPolygon)) or hasattr(g, "geoms"):
-                trace(ctx, g)
+        return None, None
+    parts = shapely.get_parts(geom)
+    while True:  # вложенные коллекции
+        nested = shapely.get_type_id(parts) >= 4  # Multi* и коллекции
+        if not nested.any():
+            break
+        parts = np.concatenate([parts[~nested], shapely.get_parts(parts[nested])])
+    parts = parts[shapely.get_type_id(parts) == 3]
+    if len(parts) == 0:
+        return None, None
+    rs = shapely.get_rings(parts)
+    xy, idx = shapely.get_coordinates(rs, return_index=True)
+    if len(xy) == 0:
+        return None, None
+    starts = np.flatnonzero(np.r_[True, idx[1:] != idx[:-1]])
+    return xy, starts.tolist()
 
 
 def fill(leaf, geom, col, a=1.0):
-    if geom is None or geom.is_empty:
+    xy, starts = rings(geom)
+    if xy is None:
         return
-    ctx = leaf.c
-    ctx.save()
-    ctx.set_fill_rule(cr.FILL_RULE_EVEN_ODD)
-    trace(ctx, geom)
-    leaf.pigment(col, a)
-    ctx.fill()
-    ctx.restore()
+    leaf._n.fill_rings(xy, starts, _paint(col), a, True)
 
 
 class clip:
@@ -101,15 +98,13 @@ class clip:
         self.leaf, self.geom = leaf, geom
 
     def __enter__(self):
-        c = self.leaf.c
-        c.save()
-        c.set_fill_rule(cr.FILL_RULE_EVEN_ODD)
-        trace(c, self.geom)
-        c.clip()
-        c.set_fill_rule(cr.FILL_RULE_WINDING)
+        xy, starts = rings(self.geom)
+        if xy is None:  # пустая область: всё отсечено
+            xy, starts = np.zeros((0, 2)), []
+        self.leaf._n.clip_rings(xy, starts)
 
     def __exit__(self, *a):
-        self.leaf.c.restore()
+        self.leaf._n.pop()
 
 
 def polys(geom):
@@ -124,20 +119,7 @@ def brush_line(leaf, pts, col, w, a=1.0, prof=None, closed=False, tin=0.12, tout
     pts = np.asarray(pts, float)
     if len(pts) < 2:
         return
-    v = stroke_poly(pts, w, tin=tin, tout=tout, wmin=0.25, prof=prof, cap=False, closed=closed)
-    if not v:
-        return
-    ctx = leaf.c
-    ctx.save()
-    ctx.set_fill_rule(cr.FILL_RULE_WINDING)
-    for poly in v:
-        ctx.move_to(*poly[0])
-        for p in poly[1:]:
-            ctx.line_to(*p)
-        ctx.close_path()
-    leaf.pigment(col, a)
-    ctx.fill()
-    ctx.restore()
+    leaf._n.stroke(pts, w, _paint(col), a, tin, tout, 0.25, prof, closed, False)
 
 
 def runs(mask):
@@ -184,7 +166,7 @@ def silhouette(p, step=2.5):
             if L < 3:
                 continue
             m = max(8, int(L / step))
-            xy = np.array([ls.interpolate(t, normalized=True).coords[0] for t in np.linspace(0, 1, m, endpoint=False)])
+            xy = shapely.get_coordinates(shapely.line_interpolate_point(ls, np.linspace(0, 1, m, endpoint=False), normalized=True))
             nrm = ring_normals(xy)
             ok = shapely.contains_xy(near, xy[:, 0], xy[:, 1])
             for r in runs(ok):
@@ -244,7 +226,6 @@ def paint_surface(leaf, p, cam, light, all_projs=None, cover=None, frames=None):
 
 
 def _shading(leaf, p, cam, light, L3, l2, k):
-    from .visible import _hull
 
     from .raster import fill_nearest, grid_over, rasterize
     from .visible import _level_polys, clean
@@ -417,11 +398,7 @@ def _outline(leaf, p, cam, light, l2, k, cover=None, projs=None):
                 continue
             sub = pts[r]
             sub_w = prof_w[r]
-            t = np.linspace(0, 1, len(sub))
-
-            def prof(x, t=t, pw=sub_w):
-                return float(np.interp(x, t, pw))
-
+            prof = (np.linspace(0, 1, len(sub)), sub_w)  # нажим по длине: ядро интерполирует как np.interp
             whole = closed and len(r) == len(pts)
             brush_line(leaf, sub, m.line, w, m.line_a, prof=prof, closed=whole,
                        tin=0.0 if whole else 0.12, tout=0.0 if whole else 0.18)

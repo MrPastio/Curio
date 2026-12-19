@@ -5,10 +5,12 @@ use numpy::{IntoPyArray, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray2,
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
+use curio::ink::{self, Stroke};
 use curio::leaf::{Leaf, LeafError, Paint, Path};
 use curio::warp;
 
 use crate::conv::{flat, read_pts};
+use crate::ink_py::Prof;
 
 fn err(e: LeafError) -> PyErr {
     match e {
@@ -155,6 +157,55 @@ impl PyLeaf {
     #[pyo3(signature = (other, x=0.0, y=0.0, a=1.0))]
     fn stamp(&self, other: PyRef<'_, PyLeaf>, x: f64, y: f64, a: f64) -> PyResult<()> {
         self.leaf.stamp(&other.leaf, x, y, a).map_err(err)
+    }
+
+    /// Залить кольца одним путём: точки (n, 2) подряд, `starts` — начало каждого кольца.
+    #[pyo3(signature = (xy, starts, col, a=1.0, even_odd=true))]
+    fn fill_rings(&self, xy: &Bound<'_, PyAny>, starts: Vec<usize>, col: &Bound<'_, PyAny>, a: f64, even_odd: bool) -> PyResult<()> {
+        let p = read_pts(xy)?;
+        self.leaf.fill_rings(&p, &starts, &paint(col)?, a, even_odd).map_err(err)
+    }
+
+    /// Ограничить рисование кольцами (чёт-нечет) до `pop`.
+    fn clip_rings(&self, xy: &Bound<'_, PyAny>, starts: Vec<usize>) -> PyResult<()> {
+        let p = read_pts(xy)?;
+        self.leaf.clip_rings(&p, &starts).map_err(err)
+    }
+
+    /// Мазок с нажимом (`curio.ink.stroke_poly`) и заливка за один вызов; `False` — мазка нет.
+    #[pyo3(signature = (q, w, col, a=1.0, tin=0.18, tout=0.3, wmin=0.08, prof=None, closed=false, cap=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn stroke(
+        &self,
+        q: &Bound<'_, PyAny>,
+        w: f64,
+        col: &Bound<'_, PyAny>,
+        a: f64,
+        tin: f64,
+        tout: f64,
+        wmin: f64,
+        prof: Option<Bound<'_, PyAny>>,
+        closed: bool,
+        cap: bool,
+    ) -> PyResult<bool> {
+        let pts = read_pts(q)?;
+        let col = paint(col)?;
+        let prof = Prof::read(prof)?;
+        let call = |t: f64| prof.eval(t);
+        let o = Stroke { tin, tout, wmin, prof: if prof.is_some() { Some(&call) } else { None }, cap, closed, ..Stroke::default() };
+        // Ошибку нажима проверяем до заливки: мазок с NaN не рисуем.
+        let polys = ink::stroke_poly(&pts, w, &o);
+        prof.take_err()?;
+        match polys {
+            None => Ok(false),
+            Some(v) if v.is_empty() => Ok(false),
+            Some(v) => {
+                let starts: Vec<usize> = v.iter().scan(0, |acc, p| { let s = *acc; *acc += p.len(); Some(s) }).collect();
+                let flat: Vec<[f64; 2]> = v.into_iter().flatten().collect();
+                self.leaf.fill_rings(&flat, &starts, &col, a, false).map_err(err)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Покрасить по маске uint8 (h×w) с левым верхним углом (x, y).
