@@ -1,0 +1,32 @@
+name: Проверки
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: curio
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Системные библиотеки
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev ffmpeg
+      - name: Библиотеки Python
+        run: pip install numpy cairocffi Pillow shapely opencv-python-headless
+      - name: Ядро
+        working-directory: curio
+        run: cargo test --release -p curio
+      - name: Модуль для Python
+        working-directory: curio
+        run: ./build.sh
+      - name: Python API
+        run: python -m unittest discover -s curio/tests -t .
