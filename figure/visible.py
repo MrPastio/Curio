@@ -72,6 +72,7 @@ class Proj:
     meshes: list = field(default_factory=list)  # растровые сетки цепочек (raster.Mesh)
     hole: object = None
     depth: float = 0.0
+    hollow: list = None  # вогнутость в вершинах сеток (кожа)
 
 
 GRID = 0.01  # px: итоговые области снапаются на сетку — GEOS не спотыкается о почти вырожденные кольца
@@ -124,9 +125,26 @@ def _end_hole(s, chains, cam):
     return None if h is None else h.buffer(-0.4)
 
 
+def _project_sheet(s, cam):
+    """Кожа — готовая сетка: область на экране берётся с её растра, а не из оболочек сечений."""
+    from . import skin
+
+    pr = Proj(s, [], full=Polygon())
+    got = None if s.mesh.empty else skin.project(s.mesh, cam, s.bias)
+    if got is not None:
+        mesh, used = got
+        pr.meshes, pr.hollow = [mesh], [s.mesh.hollow[used]]
+        pr.full = skin.region(mesh, cam)
+        pr.depth = float(np.mean(mesh.d[mesh.tri]))
+    return pr
+
+
 def project(surfaces, cam):
     out = []
     for si, s in enumerate(surfaces):
+        if s.mesh is not None:
+            out.append(_project_sheet(s, cam))
+            continue
         chains = [project_chain(align(ch), cam) for ch in s.chains]
         pr = Proj(s, chains)
         pr.meshes = [chain_mesh(cp, s.bias) for cp in chains]
@@ -164,9 +182,11 @@ def project(surfaces, cam):
 
 
 UP = 4  # во сколько раз уточняется поле перед контуром
+FINE = 260  # узлов по большей стороне перекрытия: грубее — у ушей и волос просвечивает фон
 
 
 def _smooth_ring(xy, n=2 * UP + 1):
+    """Скользящее среднее по кольцу: контур маски без ступенек."""
     if len(xy) < n + 2:
         return xy
     k = np.ones(n) / n
@@ -178,10 +198,11 @@ def _smooth_ring(xy, n=2 * UP + 1):
 def _level_polys(f, x0, y0, s):
     """Области f > 0 по сетке значений (шаг s от x0, y0): поле билинейно уточняется в UP раз,
     контур сглаживается — граница видимости идёт кривой, без ступенек сетки."""
-    fu = cv2.resize(f.astype(np.float32), (f.shape[1] * UP, f.shape[0] * UP), interpolation=cv2.INTER_LINEAR)
-    st = s / UP
-    ox = x0 + s * (0.5 / UP - 0.5)
-    oy = y0 + s * (0.5 / UP - 0.5)
+    up = 2 if f.size > 40_000 else UP  # на густой сетке хватает меньшего уточнения
+    fu = cv2.resize(f.astype(np.float32), (f.shape[1] * up, f.shape[0] * up), interpolation=cv2.INTER_LINEAR)
+    st = s / up
+    ox = x0 + s * (0.5 / up - 0.5)
+    oy = y0 + s * (0.5 / up - 0.5)
     m = np.ascontiguousarray((fu > 0).astype(np.uint8)) * 255
     cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if not cnts:
@@ -190,7 +211,7 @@ def _level_polys(f, x0, y0, s):
 
     def ring(c):
         c = c.reshape(-1, 2).astype(float)
-        return _smooth_ring(np.c_[ox + c[:, 0] * st, oy + c[:, 1] * st])
+        return _smooth_ring(np.c_[ox + c[:, 0] * st, oy + c[:, 1] * st], 2 * up + 1)
 
     out = []
     for i, c in enumerate(cnts):
@@ -227,7 +248,7 @@ def _split(Am, Bm, inter, eps, shift=0.0):
     знак — область целиком, иначе граница по линии равной глубины."""
     minx, miny, maxx, maxy = inter.bounds
     size = max(maxx - minx, maxy - miny, 1e-3)
-    s = max(0.5, size / 64)
+    s = max(0.75, size / FINE)
     grid = grid_over(inter.bounds, s)
     f, ok = _field(Am, Bm, grid, shift)
     x0, y0, _, nx, ny = grid

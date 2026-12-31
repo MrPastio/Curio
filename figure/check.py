@@ -13,6 +13,7 @@
 - air_grip — рука «держит» предмет, а ни один палец его не касается (зазор > 1,5 см);
 - foot_slide — стопа на полу поехала между кадрами (> 0,6 см; предупреждение: шаг — это нормально);
 - floor — стопа ушла под пол;
+- balance — стоит, а центр масс вышел за стопы больше чем на 3 см (предупреждение: поза «падает»);
 - jump — рывок: скорость сустава скачком меняется больше чем на 6000 см/с² (переброс локтя,
   перепутанная поза) или выше 15 м/с.
 """
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .physics import offset
 from .rig import SIDES
 
 WARN, ERROR = "warn", "error"
@@ -41,6 +43,7 @@ class Checker:
     issues: list = field(default_factory=list)
     _prev: dict = field(default_factory=dict)
     _seen: set = field(default_factory=set)
+    _still: dict = field(default_factory=dict)  # сколько секунд фигура стоит неподвижно
 
     def add(self, t, kind, who, msg, level=ERROR):
         self.issues.append(Issue(round(t, 3), kind, who, msg, level))
@@ -66,6 +69,15 @@ class Checker:
                 if a[2] < 0.025 * b.height:
                     self.add(t, "floor", name, f"лодыжка {n} на высоте {a[2]:.1f} см")
             prev = self._prev.get(name)
+            if prev is not None and t > prev[0]:
+                # Равновесие спрашивается только со стоящего: на ходу тело и должно падать вперёд.
+                still = max(float(np.linalg.norm(sk.p[j] - prev[1].p[j])) for j in ("pelvis", "ankle.r", "ankle.l")) / (t - prev[0])
+                stands = sk.p["pelvis"][2] > 0.85 * fig.rig.rest["pelvis"][2]  # сидящего держит сиденье
+                self._still[name] = self._still.get(name, 0.0) + t - prev[0] if still < 3 and stands else 0.0
+                if self._still[name] > 0.25:
+                    over = offset(sk)
+                    if over is not None and over > 3:
+                        self.add(t, "balance", name, f"центр масс за опорой на {over:.1f} см", WARN)
             if prev is not None:
                 dt = t - prev[0]
                 if dt > 0:
@@ -119,6 +131,7 @@ class Checker:
     def cut(self):
         """Склейка планов: прошлый кадр — другой план, скорость и скольжение по нему не считаются."""
         self._prev.clear()
+        self._still.clear()
 
     def errors(self):
         return [i for i in self.issues if i.level == ERROR]

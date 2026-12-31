@@ -173,7 +173,8 @@ class Build:
     legs — высота тазобедренного сустава в долях роста (у ребёнка ноги короче),
     shoulders / hips — половина расстояния между плечевыми / тазобедренными суставами,
     hand / foot — длина кисти / стопы в долях роста, girth — множитель толщины тела,
-    arms — множитель длины рук, neck — множитель длины шеи, sex — 'm' или 'f' (форма груди и таза).
+    arms — множитель длины рук, neck — множитель длины шеи, sex — 'm' или 'f' (форма груди и таза),
+    muscle — развитость мышц (1 — обычный взрослый), fat — жир под кожей (0 — сухой, 1 — полный).
     """
 
     height: float = 176.0
@@ -188,18 +189,25 @@ class Build:
     neck: float = 1.0
     sex: str = "m"
     name: str = "man"
+    muscle: float = 1.0
+    fat: float = 0.15
 
     @property
     def head_h(self):
         return self.height / self.heads
 
+    @property
+    def grown(self):
+        """0 — ребёнок (6 голов и меньше), 1 — взрослый: развитие мышц и формы таза."""
+        return float(np.clip((self.heads - 6.0) / 0.9, 0, 1))
+
 
 MAN = Build()
-WOMAN = Build(164, 7.3, 0.505, 0.096, 0.056, 0.106, 0.148, 0.97, sex="f", name="woman")
-TEEN = Build(171, 7.1, 0.51, 0.101, 0.05, 0.109, 0.153, 0.9, name="teen")
-GIRL = Build(128, 6.0, 0.46, 0.098, 0.05, 0.106, 0.148, 0.92, sex="f", name="girl")
-OLD_WOMAN = Build(154, 6.9, 0.49, 0.094, 0.058, 0.106, 0.146, 1.08, 0.98, 0.9, sex="f", name="old_woman")
-OLD_MAN = Build(170, 7.3, 0.505, 0.103, 0.052, 0.109, 0.152, 1.04, 1.0, 0.95, name="old_man")
+WOMAN = Build(164, 7.3, 0.505, 0.092, 0.058, 0.106, 0.148, 0.97, sex="f", name="woman", muscle=0.72, fat=0.35)
+TEEN = Build(171, 7.1, 0.51, 0.101, 0.05, 0.109, 0.153, 0.9, name="teen", muscle=0.7, fat=0.1)
+GIRL = Build(128, 6.0, 0.46, 0.098, 0.05, 0.106, 0.148, 0.92, sex="f", name="girl", muscle=0.4, fat=0.35)
+OLD_WOMAN = Build(154, 6.9, 0.49, 0.094, 0.058, 0.106, 0.146, 1.08, 0.98, 0.9, sex="f", name="old_woman", muscle=0.6, fat=0.6)
+OLD_MAN = Build(170, 7.3, 0.505, 0.103, 0.052, 0.109, 0.152, 1.04, 1.0, 0.95, name="old_man", muscle=0.75, fat=0.4)
 BUILDS = {b.name: b for b in (MAN, WOMAN, TEEN, GIRL, OLD_WOMAN, OLD_MAN)}
 
 
@@ -209,10 +217,10 @@ def rest_positions(b: Build):
     child = float(np.clip((b.heads - 5.5) / 2.0, 0, 1))
     arm_k = (0.93 + 0.07 * child) * b.arms
     hip_z = b.legs * H
-    sh_z = H - 1.33 * hh
-    neck_z = sh_z + 0.13 * hh * b.neck + 0.03 * hh
+    sh_z = H - 1.47 * hh  # центр плечевого сустава; акромион на 0,16 hh выше
     head_z = H - 0.7 * hh
-    chest_z = sh_z - 0.85 * hh
+    neck_z = head_z - 0.5 * hh * b.neck  # основание шеи — между C7 и ярёмной ямкой
+    chest_z = H - 2.18 * hh
     spine_z = hip_z + 0.45 * (chest_z - hip_z)
     upper = 0.186 * H * arm_k
     fore = 0.146 * H * arm_k
@@ -392,6 +400,9 @@ class Rig:
         offsets = np.asarray([self.offset[j] for j in ORDER], float)
         arrays = _native.forward(rp, root_R.tolist(), _PARENTS, offsets, turns)
         p, R, L = (dict(zip(ORDER, values)) for values in arrays)
+        for n in SIDES:
+            if n not in pose.reach:
+                self._girdle(n, p, R, L)
         for n, goal in pose.plant.items():
             self._plant(n, goal, p, R, L, notes, root_R)
         for n, goal in pose.reach.items():
@@ -411,6 +422,23 @@ class Rig:
         if close is not None:
             notes.append(("too_close", name, round(close, 2)))
         return np.asarray(joint), np.asarray(target)
+
+    def _girdle(self, n, p, R, L):
+        """Рука выше 35° поднимается вместе с ключицей: плечо идёт вверх и вперёд, как у человека.
+        Направление самой руки в мире остаётся заданным — едет только плечевой сустав."""
+        sh, clav = f"shoulder.{n}", f"clav.{n}"
+        d = R[clav].T @ R[sh] @ (-Z)
+        up = degrees(np.arccos(np.clip(-d[2], -1, 1)))
+        if up <= 35:
+            return
+        a = angles_of(clav, L[clav])
+        k = (up - 35) / 135
+        a["shrug"] = min(a["shrug"] + 24 * k, LIMITS["clav"]["shrug"][1])
+        a["forward"] = float(np.clip(a["forward"] + 10 * k * d[1], *LIMITS["clav"]["forward"]))
+        world = R[sh]
+        L[clav] = local_matrix(clav, a)
+        L[sh] = (R["chest"] @ L[clav]).T @ world
+        self.fk(p["pelvis"], R["pelvis"] @ L["pelvis"].T, L, only=self.subtree(clav), p=p, R=R)
 
     def _reach(self, n, goal: Reach, p, R, L, notes):
         s = SIDES[n]

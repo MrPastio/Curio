@@ -16,6 +16,7 @@ use curio::rng::Rng;
 mod audio_py;
 mod conv;
 mod fabric_py;
+mod flesh_py;
 mod hand_py;
 mod ink_py;
 mod leaf_py;
@@ -187,6 +188,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRng>()?;
     audio_py::register(m)?;
     fabric_py::register(m)?;
+    flesh_py::register(m)?;
     hand_py::register(m)?;
     ink_py::register(m)?;
     leaf_py::register(m)?;

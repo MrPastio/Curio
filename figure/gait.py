@@ -48,6 +48,8 @@ class Gait:
     arms: float = 22.0  # мах рук вперёд-назад, градусы
     lean: float = 4.0  # наклон корпуса вперёд, градусы
     width: float = 0.0  # шире/уже колея, см
+    drop: float = 4.5  # таз опускается со стороны ноги в воздухе, градусы
+    track: float = 0.55  # колея в долях ширины таза: человек ставит стопы почти в линию
 
 
 def _ease(x):
@@ -236,7 +238,11 @@ class Walk:
 
     def _spot(self, k, n):
         c, h = self.track(k)
-        ax = self.rig.rest[f"ankle.{n}"][0] + SIDES[n] * self.g.width / 2
+        ax = self.rig.rest[f"ankle.{n}"][0]
+        # На ходу колея узкая, у стоящего стопы под тазом: переходит вместе с длиной шага.
+        near = [np.linalg.norm(self.track(k + d)[0] - self.track(k + d - 1)[0]) for d in (0, 1)]
+        go = _ease(min(near) / (0.5 * self.g.stride * self.rig.build.height))
+        ax = ax * (1 - go * (1 - self.g.track)) + SIDES[n] * self.g.width / 2
         return v3(c[0], c[1], 0) + rz(h) @ X * ax, h - SIDES[n] * 5
 
     def _move(self, k, n):
@@ -310,7 +316,8 @@ class Walk:
         c, h, a = self.body(u)
         side = rz(h) @ X
         z_top = rig.rest["pelvis"][2] - 0.012 * H
-        z = z_top - a * g.bob * H * (0.5 + 0.5 * np.cos(2 * pi * u))  # ниже всего в двойной опоре
+        # Ниже всего сразу после касания: колено опорной ноги принимает вес.
+        z = z_top - a * g.bob * H * (0.5 + 0.5 * np.cos(2 * pi * (u - 0.1)))
         # К опорной ноге: середина одиночной опоры правой — u ≈ 0.6, левой — 1.6.
         lat = -a * g.sway * H * np.cos(pi * (u + 0.4))
         p = v3(c[0], c[1], 0) + side * lat
@@ -318,13 +325,18 @@ class Walk:
         for j, ang in RELAXED.items():
             pose.set(j, **ang)
         sw = a * np.cos(pi * u)
-        pose.set("pelvis", turn=g.turn * sw, bend=g.lean * 0.4)
-        pose.set("spine", bend=g.lean * 0.6)
-        pose.set("chest", turn=-g.turn * 1.2 * sw, bend=g.lean * 0.3)
+        # Опорная — правая при u ≈ 0.6: таз повисает влево, поясница и грудь возвращают плечи в горизонт.
+        tip = -a * g.drop * np.cos(pi * (u + 0.4))
+        pose.set("pelvis", turn=g.turn * sw, bend=g.lean * 0.4, side=-tip)
+        pose.set("spine", bend=g.lean * 0.6, side=0.75 * tip)
+        pose.set("chest", turn=-g.turn * 1.9 * sw, bend=g.lean * 0.3, side=0.45 * tip)
+        # Голова смотрит вперёд: шея гасит поворот и наклон плеч.
+        pose.set("neck", turn=g.turn * 0.6 * sw, side=-0.2 * tip)
         for n in SIDES:
             arm = -g.arms * sw * (1 if n == "r" else -1)  # рука вперёд с противоположной ногой
-            pose.set(f"shoulder.{n}", forward=2 + arm, out=6)
-            pose.set(f"elbow.{n}", bend=14 + max(0.0, arm) * 0.6)
+            arm = arm if arm > 0 else 0.78 * arm  # назад плечо идёт меньше, чем вперёд
+            pose.set(f"shoulder.{n}", forward=3 + arm, out=5)
+            pose.set(f"elbow.{n}", bend=14 + max(0.0, arm) * 0.8)
             pose.plant[n] = self.foot(u, n)
         return pose
 

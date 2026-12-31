@@ -1,10 +1,9 @@
-"""Тело: объёмы по скелету. Анатомия — таблицы колец (сечений) в системах суставов.
+"""Фигура: открытая кожа, голова, кисти и одежда на одном скелете.
 
-Почему так: если руки и ноги — трубы по экранным точкам, а торс — плоский многоугольник,
-при повороте фигура разваливается. Здесь каждое кольцо привязано к суставу
-(таз, поясница, грудь, плечо, локоть…) и едет вместе с ним; длины — из скелета, толщины — в «головах»
-(высота головы hh), с поправками на пол и полноту. Одна и та же функция rings() даёт сечения и телу,
-и одежде (с запасом ease), поэтому рукав всегда сидит по руке, а штанина — по ноге.
+Кожа — сетка плоти (anatomy.py): мышцы от кости к кости, один кусок на торс, руку, ногу и стопу.
+Одежде нужны не мышцы, а обхваты: rings() отдаёт сечения (кольца) в системах суставов — таз, поясница,
+грудь, плечо, локоть. Мерки снимаются с той же плоти (anatomy.measures), поэтому вещь сидит на теле,
+которое под ней нарисовано бы, и едет вместе с суставами в любой позе.
 
 Части: torso, yoke (плечевой пояс), neck, arm.{r,l}.upper, arm.{r,l}.fore, leg.{r,l}.thigh,
 leg.{r,l}.shin, foot.{r,l}; кисти — hand.py, голова — head.py.
@@ -18,79 +17,34 @@ import numpy as np
 
 from .geom import X, Y, Z, ortho_part, rot, unit, v3
 from .rig import SIDES, Build, Rig, Skel
+from .skin import Sheet
 from .volume import Section, Surface
 
-# ------------------------------------------------------------------ таблицы анатомии
-# Торс: (сустав, центр (x, y, z) в hh от сустава, (полуширина, полутолщина) в hh).
-TORSO = {
-    "m": [
-        ("pelvis", (0, -0.07, -0.40), (0.30, 0.24)),  # промежность
-        ("pelvis", (0, -0.06, -0.26), (0.56, 0.38)),  # низ ягодиц
-        ("pelvis", (0, -0.05, -0.10), (0.70, 0.43)),  # большие вертелы, ягодицы
-        ("pelvis", (0, -0.01, 0.20), (0.68, 0.41)),  # гребни таза
-        ("spine", (0, 0.00, 0.00), (0.61, 0.38)),  # талия
-        ("chest", (0, 0.03, -0.42), (0.67, 0.43)),  # низ рёбер
-        ("chest", (0, 0.05, 0.02), (0.74, 0.47)),  # грудь
-        ("chest", (0, 0.02, 0.40), (0.75, 0.45)),  # уровень подмышек
-        ("chest", (0, -0.01, 0.66), (0.70, 0.41)),  # под ключицами
-        ("chest", (0, -0.04, 0.84), (0.50, 0.33)),  # верх плеч (дальше — плечевой пояс)
-    ],
-    "f": [
-        ("pelvis", (0, -0.08, -0.40), (0.32, 0.25)),
-        ("pelvis", (0, -0.07, -0.26), (0.62, 0.40)),
-        ("pelvis", (0, -0.06, -0.10), (0.79, 0.46)),
-        ("pelvis", (0, -0.02, 0.20), (0.72, 0.42)),
-        ("spine", (0, 0.00, 0.02), (0.52, 0.35)),
-        ("chest", (0, 0.02, -0.42), (0.58, 0.39)),
-        ("chest", (0, 0.03, 0.02), (0.64, 0.41)),
-        ("chest", (0, 0.01, 0.40), (0.67, 0.41)),
-        ("chest", (0, -0.01, 0.66), (0.63, 0.38)),
-        ("chest", (0, -0.04, 0.84), (0.45, 0.31)),
-    ],
-}
-# Грудь у женской фигуры: центр в системе груди и полуоси (ширина, выступ, высота), hh.
-BREAST = ((0.27, 0.33, -0.02), (0.2, 0.17, 0.19))
-# Шея: (сустав, центр, (полуширина, полутолщина)).
-NECK = [
-    ("neck", (0, -0.03, -0.2), (0.29, 0.29)),
-    ("neck", (0, -0.01, 0.04), (0.22, 0.24)),
-    ("head", (0, -0.03, -0.2), (0.21, 0.23)),
-]
-# Звенья рук и ног: (t — доля длины кости, (x наружу, y вперёд) в hh, (полуширина x, полутолщина y)).
-UPPER = [
-    (-0.15, (0.03, -0.01), (0.1, 0.12)),  # купол дельты
-    (-0.10, (0.05, -0.01), (0.20, 0.23)),  # верх дельты над суставом
-    (0.08, (0.05, 0.00), (0.225, 0.245)),
-    (0.34, (0.02, 0.01), (0.19, 0.21)),
-    (0.62, (0.00, 0.02), (0.165, 0.19)),  # бицепс
-    (0.88, (0.00, 0.00), (0.15, 0.16)),
-    (1.03, (0.00, -0.01), (0.145, 0.145)),  # локоть
-]
-# Предплечье: ось ширины поворачивается от локтя (x) к запястью (ось большого пальца).
-FORE = [
-    (-0.04, (0.0, -0.01), (0.15, 0.145)),
-    (0.16, (0.01, 0.01), (0.165, 0.15)),
-    (0.45, (0.0, 0.0), (0.135, 0.115)),
-    (0.76, (0.0, 0.0), (0.115, 0.085)),
-    (0.97, (0.0, 0.0), (0.108, 0.073)),
-    (1.05, (0.0, 0.0), (0.104, 0.07)),
-]
-THIGH = [
-    (-0.12, (-0.02, -0.01), (0.30, 0.31)),
-    (0.06, (0.03, 0.00), (0.345, 0.335)),
-    (0.30, (0.01, 0.02), (0.32, 0.32)),
-    (0.62, (0.00, 0.02), (0.26, 0.26)),
-    (0.88, (0.00, 0.01), (0.20, 0.21)),
-    (1.00, (0.00, 0.03), (0.19, 0.20)),  # колено, надколенник спереди
-]
-SHIN = [
-    (-0.04, (0.0, 0.02), (0.185, 0.2)),
-    (0.12, (0.0, -0.01), (0.18, 0.2)),
-    (0.32, (0.0, -0.05), (0.19, 0.225)),  # икра
-    (0.60, (0.0, -0.02), (0.15, 0.17)),
-    (0.88, (0.0, 0.00), (0.11, 0.12)),
-    (1.02, (0.0, 0.00), (0.11, 0.115)),
-]
+SKIN_BLUR = 0.03  # сглаживание тона кожи в высотах головы: мелкая сетка мышц не рябит тенью
+
+# ------------------------------------------------------------------ где снимать мерки
+# Сами обхваты меряет anatomy.measures по плоти; здесь — только на каких высотах.
+# Торс: (сустав, высота от него в hh).
+TORSO_AT = (
+    ("pelvis", -0.40),  # промежность
+    ("pelvis", -0.26),  # низ ягодиц
+    ("pelvis", -0.10),  # большие вертелы, ягодицы
+    ("pelvis", 0.20),  # гребни таза
+    ("spine", 0.00),  # талия
+    ("chest", -0.42),  # низ рёбер
+    ("chest", 0.02),  # грудь
+    ("chest", 0.36),  # уровень подмышек
+    ("chest", 0.58),  # под ключицами
+    ("chest", 0.74),  # верх плеч (дальше — плечевой пояс)
+)
+NECK_AT = (("neck", -0.10), ("neck", 0.10), ("head", -0.14))
+# Звенья: (доля длины кости, сжатие купола на торце).
+UPPER_AT = ((-0.15, 0.45), (-0.09, 0.88), (0.08, 1), (0.34, 1), (0.62, 1), (0.88, 1), (1.03, 1))
+FORE_AT = ((-0.04, 1), (0.16, 1), (0.45, 1), (0.76, 1), (0.97, 1), (1.05, 0.97))
+THIGH_AT = ((-0.12, 0.92), (0.06, 1), (0.30, 1), (0.62, 1), (0.88, 1), (1.00, 1))
+SHIN_AT = ((-0.04, 1), (0.12, 1), (0.32, 1), (0.60, 1), (0.88, 1), (1.02, 1))
+# Женская грудь: центр в системе груди и полуоси (ширина, выступ, высота), hh.
+BREAST = ((0.33, 0.33, 0.12), (0.21, 0.19, 0.21))
 # Стопа: в системе лодыжки, ось — вперёд (+y). (y в длинах стопы F, z в высотах лодыжки a,
 # полуширина в F, полувысота в a). Пальцы — в системе плюснефалангового сустава (toe).
 FOOT = [
@@ -100,18 +54,6 @@ FOOT = [
     (0.40, -0.66, 0.19, 0.33),
 ]
 TOES = [(0.0, 0.0, 0.19, 0.3), (0.14, -0.05, 0.17, 0.23), (0.27, -0.09, 0.1, 0.14)]
-
-PARTS_SIDE = ("arm.{n}.upper", "arm.{n}.fore", "leg.{n}.thigh", "leg.{n}.shin", "foot.{n}")
-
-
-def girth_of(b: Build, part):
-    """Множитель толщины: общая полнота, у пожилых — живот и бёдра, у детей — тоньше руки."""
-    g = b.girth
-    if part == "torso":
-        return g
-    if part.startswith(("arm", "neck")):
-        return 1 + (g - 1) * 0.7
-    return 1 + (g - 1) * 0.85
 
 
 @dataclass
@@ -137,61 +79,58 @@ def _slerp_axis(a, b, axis, w):
 
 
 def rings(sk: Skel, part: str, ease=0.0, scale=1.0, belly=0.0):
-    """Сечения части тела в мире. ease — запас в см на каждую сторону (одежда поверх тела),
+    """Обхваты части тела в мире: по ним сидит одежда. ease — запас в см на каждую сторону,
     scale — множитель толщины, belly — выпуклость живота в hh (пожилые, тулуп с поясом)."""
+    from .anatomy import measures
+
     b = sk.build
     hh = b.head_h
-    gk = girth_of(b, part.split(".")[0] if not part.startswith(("arm", "leg", "foot")) else part) * scale
+    M = measures(b)
 
     def rr(r):
-        return r * hh * gk + ease
+        return r * scale + ease
 
     p, R = sk.p, sk.R
     out = []
-    if part == "torso":
-        for j, (jn, c, (w, d)) in enumerate(TORSO[b.sex]):
-            c = list(c)
-            if belly and jn in ("spine", "pelvis") and c[2] > -0.2:
-                c[1] += belly * 0.6
-                d = d + belly
-            out.append(Ring(_sec(p[jn], R[jn], np.array(c) * hh, rr(w), rr(d)), part, j / (len(TORSO[b.sex]) - 1)))
-        return out
-    if part == "neck":
-        for j, (jn, c, (w, d)) in enumerate(NECK):
-            k = 0.88 if b.sex == "f" else 1.0
-            out.append(Ring(_sec(p[jn], R[jn], np.array(c) * hh, rr(w * k), rr(d * k)), part, j / 2))
+    if part in ("torso", "neck"):
+        rows = M[part]
+        for j, (jn, c, w, d) in enumerate(rows):
+            c = np.array(c)
+            if belly and jn in ("spine", "pelvis") and TORSO_AT[j][1] > -0.2:
+                c[1] += belly * 0.6 * hh
+                d = d + belly * hh
+            out.append(Ring(_sec(p[jn], R[jn], c, rr(w), rr(d)), part, j / (len(rows) - 1)))
         return out
     if part == "yoke":
-        return _yoke(sk, ease, gk)
+        return _yoke(sk, M["yoke"], ease, scale)
     kind, n = part.split(".")[0], part.split(".")[1]
     s = SIDES[n]
     if kind == "arm":
         seg = part.split(".")[2]
         if seg == "upper":
             j, L = f"shoulder.{n}", sk.length(f"shoulder.{n}", f"elbow.{n}")
-            for t, (x, y), (w, d) in UPPER:
-                c = v3(s * x * hh, y * hh, -t * L)
-                out.append(Ring(_sec(p[j], R[j], c, rr(w), rr(d)), part, t))
+            for t, (x, y), w, d in M["arm.upper"]:
+                out.append(Ring(_sec(p[j], R[j], v3(s * x, y, -t * L), rr(w), rr(d)), part, t))
             return out
         j, L = f"elbow.{n}", sk.length(f"elbow.{n}", f"wrist.{n}")
         axis = unit(p[f"wrist.{n}"] - p[j])
         u_el = R[j] @ X
         u_wr = R[f"wrist.{n}"] @ Y  # ось большого пальца
-        for t, (x, y), (w, d) in FORE:
+        for t, (x, y), w, d in M["arm.fore"]:
             wgt = float(np.clip(t, 0, 1)) ** 1.5
             u = _slerp_axis(u_el, u_wr, axis, wgt)
             v = np.cross(axis, u)
-            c = p[j] + axis * (t * L) + R[j] @ v3(s * x * hh, y * hh, 0)
+            c = p[j] + axis * (t * L) + R[j] @ v3(s * x, y, 0)
             out.append(Ring(Section(c, u * rr(w), v * rr(d)), part, t))
         return out
     if kind == "leg":
         seg = part.split(".")[2]
-        tab, j, j2 = (THIGH, f"hip.{n}", f"knee.{n}") if seg == "thigh" else (SHIN, f"knee.{n}", f"ankle.{n}")
+        j, j2 = (f"hip.{n}", f"knee.{n}") if seg == "thigh" else (f"knee.{n}", f"ankle.{n}")
         L = sk.length(j, j2)
-        for t, (x, y), (w, d) in tab:
-            c = v3(s * x * hh, y * hh, -t * L)
-            out.append(Ring(_sec(p[j], R[j], c, rr(w), rr(d)), part, t))
+        for t, (x, y), w, d in M[f"leg.{seg}"]:
+            out.append(Ring(_sec(p[j], R[j], v3(s * x, y, -t * L), rr(w), rr(d)), part, t))
         return out
+    gk = 1 + (b.girth - 1) * 0.85
     if kind == "foot":
         F = b.foot * b.height
         a = 0.039 * b.height  # высота лодыжки, как в rig.rest_positions
@@ -207,36 +146,33 @@ def rings(sk: Skel, part: str, ease=0.0, scale=1.0, belly=0.0):
     raise KeyError(part)
 
 
-def _yoke(sk, ease, gk):
-    """Плечевой пояс: трапеция от плеча через основание шеи к другому плечу (дуга сечений)."""
+def _yoke(sk, stations, ease, scale):
+    """Плечевой пояс: скат от шеи к плечам дугой сечений. stations — у шеи, посередине, над
+    плечевым суставом: (высота верха, центр по глубине, полуглубина) в позе стоя."""
     b = sk.build
     hh = b.head_h
     p, R = sk.p, sk.R
     up = R["chest"] @ Z
     fwd = R["chest"] @ Y
-    neck_base = p["neck"] + up * (-0.12 * hh) + fwd * (-0.02 * hh)
-    order = []
+    side = R["chest"] @ X
+    rest = Rig(b).rest
+    r = 0.20 * hh  # полувысота сечения
+    (z0, y0, d0), (z1, y1, d1), (z2, y2, d2) = stations
+    base = p["neck"] + up * (z0 - r - rest["neck"][2]) + fwd * (y0 - rest["neck"][1])
+    seq = [(base, r, d0)]
     for n, s in (("l", -1), ("r", 1)):
-        sh = p[f"shoulder.{n}"] + up * (0.06 * hh) + fwd * (-0.02 * hh)
-        mid = neck_base * 0.45 + sh * 0.55 + up * (0.04 * hh)
-        order.append((s, sh, mid))
-    seq = [
-        (order[0][1], 0.22, 0.25),
-        (order[0][2], 0.24, 0.3),
-        (neck_base, 0.22, 0.31),
-        (order[1][2], 0.24, 0.3),
-        (order[1][1], 0.22, 0.25),
-    ]
-    # Концы — купола над дельтами: плечо круглое, а не обрубленное.
-    # При добавлении левой пары индексы сдвигаются. Правый край всегда последний.
-    for end, k in ((0, -1), (-1, 1)):
-        c, ru, rv = seq[end]
-        out_dir = unit(seq[end][0] - seq[end - k][0])
-        caps = [(c + out_dir * 0.1 * hh - up * 0.03 * hh, ru * 0.75, rv * 0.8), (c + out_dir * 0.16 * hh - up * 0.06 * hh, ru * 0.35, rv * 0.4)]
-        if k < 0:
-            seq = caps[::-1] + seq
-        else:
-            seq = seq + caps
+        S = p[f"shoulder.{n}"]
+        rs = rest[f"shoulder.{n}"]
+        end = S + up * (z2 - r - rs[2]) + fwd * (y2 - rs[1])
+        # Середина ската едет наполовину за плечом: поднятая рука тянет её вверх.
+        flat = p["neck"] + side * (s * abs(rs[0]) * 0.5) + up * (z1 - r - rest["neck"][2]) + fwd * (y1 - rest["neck"][1])
+        shift = end - (p["neck"] + side * rs[0] + up * (z2 - r - rest["neck"][2]) + fwd * (y2 - rest["neck"][1]))
+        mid = flat + shift * 0.5
+        out = unit(end - mid)
+        # Концы — купола над дельтами: плечо круглое, а не обрубленное.
+        run = [(mid, r, d1), (end, r * 0.95, d2), (end + out * 0.10 * hh - up * 0.035 * hh, r * 0.72, d2 * 0.8),
+               (end + out * 0.16 * hh - up * 0.07 * hh, r * 0.34, d2 * 0.4)]
+        seq = run[::-1] + seq if s < 0 else seq + run
     out = []
     for i, (c, ru, rv) in enumerate(seq):
         a = seq[max(0, i - 1)][0]
@@ -244,16 +180,19 @@ def _yoke(sk, ease, gk):
         ax = unit(bb - a)
         u = unit(ortho_part(up, ax))
         v = np.cross(ax, u)
-        out.append(Ring(Section(c, u * (ru * hh * gk + ease), v * (rv * hh * gk + ease)), "yoke", i / (len(seq) - 1)))
+        out.append(Ring(Section(c, u * (ru * scale + ease), v * (rv * scale + ease)), "yoke", i / (len(seq) - 1)))
     return out
 
 
 def breasts(sk, ease=0.0, scale=1.0):
-    """Две короткие цепочки-эллипсоида на груди (женская фигура)."""
+    """Две короткие цепочки-эллипсоида на груди (взрослая женская фигура)."""
     b = sk.build
+    if b.sex != "f" or b.grown == 0:
+        return []
     hh = b.head_h
     (x, y, z), (w, d, hgt) = BREAST
     out = []
+    scale = scale * b.grown * (0.86 + 0.3 * b.fat)
     for s in (1, -1):
         c = sk.point("chest", v3(s * x, y - d * 0.6, z) * hh)
         fw = sk.R["chest"] @ Y
@@ -264,6 +203,19 @@ def breasts(sk, ease=0.0, scale=1.0):
             ch.append(Section(cc, u * (w * hh * k * scale + ease), sk.R["chest"] @ Z * (hgt * hh * k * scale + ease)))
         out.append(ch)
     return out
+
+
+def bone_t(sk, v, a, mid, b):
+    """Доля вдоль двух костей: 0…1 — первая, 1…2 — вторая; граница — по биссектрисе сустава."""
+    d1, d2 = sk.p[mid] - sk.p[a], sk.p[b] - sk.p[mid]
+    t1 = (v - sk.p[a]) @ d1 / (d1 @ d1)
+    t2 = (v - sk.p[mid]) @ d2 / (d2 @ d2)
+    far = (v - sk.p[mid]) @ (unit(d1) + unit(d2)) > 0
+    return np.where(far, 1 + np.maximum(t2, 0), np.minimum(t1, 1))
+
+
+def _between(t, lo, hi):
+    return (t >= lo) & (t <= hi)
 
 
 DENSE = 3  # промежуточных сечений между кольцами таблиц: силуэт — кривая, а не ломаная
@@ -311,78 +263,82 @@ class Figure:
             out |= set(g.covers)
         return out
 
-    def parts(self):
-        out = ["torso", "yoke", "neck"]
-        for n in SIDES:
-            out += [x.format(n=n) for x in PARTS_SIDE]
-        return out
-
     def body_surfaces(self, sk, geos):
+        """Открытая кожа: по одной сетке на торс, руку, ногу и стопу. Под одеждой кожи нет —
+        нечему просвечивать и проваливаться сквозь ткань."""
+        from . import anatomy
+        from .cloth import cut
         from .hand import hand_surfaces
 
         b, nm, m = sk.build, self.name, self.skin
         hh = b.head_h
         cov = self.covered()
-        S = {}
-
-        def add(part, chains, joins=(), **kw):
-            if part in cov:
-                return
-            group = f"{nm}." + ".".join(part.split(".")[:2])  # рука целиком, нога целиком — один градиент
-            S[part] = Surface(f"{nm}.{part}", chains, m, group, joins=tuple(joins), line_w=self.line_w,
-                              streak=kw.pop("streak", True), **kw)
-
-        p = sk.p
-        tchains = [chain(rings(sk, "torso"))]
-        if b.sex == "f":
-            tchains += breasts(sk)
-        tj = [(f"{nm}.neck", p["neck"], 0.3 * hh)]
-        for n in SIDES:
-            tj += [(f"{nm}.arm.{n}.upper", p[f"shoulder.{n}"], 0.3 * hh), (f"{nm}.leg.{n}.thigh", p[f"hip.{n}"], 0.38 * hh)]
-        add("torso", tchains + [chain(rings(sk, "yoke"))], tj, streak=False)
-        from .cloth import cut
-
-        neck = rings(sk, "neck")
-        if any(getattr(g, "collar", None) in ("stand", "turtle") for g in self.garments):
-            # Край кожи спрятан внутри стойки даже при наклоне головы.
-            neck = cut(neck, 1.0, 0.26)
-        add("neck", [chain(neck)], [(f"{nm}.torso", p["neck"] - sk.R["chest"] @ Z * 0.12 * hh, 0.3 * hh),
-                                    (f"{nm}.head", p["head"], 0.3 * hh)])
-        # У манжеты оставляем небольшой нахлёст. Скрытая часть руки иначе
-        # пробивается сквозь ткань на сгибе, особенно при взгляде вдоль кости.
+        flesh = anatomy.body_of(sk)
         sleeve = max((getattr(g, "sleeve", 0.0) for g in self.garments), default=0.0)
+        # Стойка воротника держит край кожи внутри даже при наклоне головы.
+        tall = any(getattr(g, "collar", None) in ("stand", "turtle") for g in self.garments)
+        out = []
 
-        def bare_arm(part, covered):
-            if part in cov:
-                return []
-            rs = rings(sk, part)
-            # Кисть заходит под рукав. Избыток кожи со стороны предплечья
-            # образует поперечную полосу поверх ладони у края манжеты.
-            end = 1.0 if part.endswith(".fore") and covered >= 0.9 else rs[-1].t
-            if covered > 0.15:
-                rs = cut(rs, end, min(covered, 1.0) - 0.12)
-            return [chain(rs)]
+        def add(part, zone, sheet, ring_sets, **kw):
+            if not sheet.empty:
+                out.append(Surface(f"{nm}.{part}", ring_sets, m, f"{nm}.body", line_w=self.line_w, streak=False,
+                                   shade_blur=SKIN_BLUR * hh, mesh=sheet, tags={"zone": zone}, **kw))
+            return f"{nm}.{part}"
 
+        def sheet(zone, mask=None):
+            q = Sheet(*flesh.skin(zone))
+            return q if mask is None else q.keep(mask(q.v))
+
+        up = sk.R["chest"] @ Z
+        neck_ring = rings(sk, "neck")
+        if "torso" not in cov:
+            chains = [chain(rings(sk, "torso")), chain(rings(sk, "yoke"))]
+            add("torso", "trunk", sheet("trunk"), chains, over={f"{nm}.arm": 0.3, f"{nm}.leg": 0.3})
+        elif "neck" not in cov:
+            lo = 0.06 if tall else -0.2
+
+            def on_neck(v):
+                q = v - sk.p["neck"]
+                h = q @ up
+                return (h > lo * hh) & (np.linalg.norm(q - np.outer(h, up), axis=1) < 0.36 * hh)
+
+            ring_cut = cut(neck_ring, 1.0, 0.26) if tall else neck_ring
+            add("neck", "trunk", sheet("trunk", on_neck), [chain(ring_cut)])
+        wrist = {}
         for n in SIDES:
-            add(f"arm.{n}.upper", bare_arm(f"arm.{n}.upper", sleeve),
-                [(f"{nm}.torso", p[f"shoulder.{n}"], 0.3 * hh), (f"{nm}.arm.{n}.fore", p[f"elbow.{n}"], 0.17 * hh)])
-            add(f"arm.{n}.fore", bare_arm(f"arm.{n}.fore", sleeve - 1),
-                [(f"{nm}.arm.{n}.upper", p[f"elbow.{n}"], 0.17 * hh), (f"{nm}.hand.{n}.palm", p[f"wrist.{n}"], 0.14 * hh)])
-            add(f"leg.{n}.thigh", [chain(rings(sk, f"leg.{n}.thigh"))],
-                [(f"{nm}.torso", p[f"hip.{n}"], 0.38 * hh), (f"{nm}.leg.{n}.shin", p[f"knee.{n}"], 0.22 * hh)])
-            add(f"leg.{n}.shin", [chain(rings(sk, f"leg.{n}.shin"))],
-                [(f"{nm}.leg.{n}.thigh", p[f"knee.{n}"], 0.22 * hh), (f"{nm}.foot.{n}", p[f"ankle.{n}"], 0.14 * hh)])
-            add(f"foot.{n}", [chain(rings(sk, f"foot.{n}"))], [(f"{nm}.leg.{n}.shin", p[f"ankle.{n}"], 0.14 * hh)], streak=False)
-        out = list(S.values())
+            U, F_ = f"arm.{n}.upper", f"arm.{n}.fore"
+            wrist[n] = f"{nm}.arm.{n}"
+            if not {U, F_} <= cov:
+                # У манжеты кожа заходит под рукав: иначе на сгибе виден просвет.
+                lo = max(sleeve, 1.0 if U in cov else 0.0) - 0.12 if sleeve > 0.15 or U in cov else -9.0
+                hi = 1.0 if F_ in cov else 9.0
+                q = sheet(f"arm.{n}", lambda v, n=n, lo=lo, hi=hi: _between(
+                    bone_t(sk, v, f"shoulder.{n}", f"elbow.{n}", f"wrist.{n}"), lo, hi))
+                chains = []
+                for part, a in ((U, 0.0), (F_, 1.0)):
+                    if part not in cov:
+                        rs = rings(sk, part)
+                        chains.append(chain(cut(rs, 1.0, lo - a) if lo - a > rs[0].t else rs))
+                name = f"arm.{n}" if len(chains) == 2 else (F_ if U in cov else U)
+                wrist[n] = add(name, f"arm.{n}", q, chains, over={f"{nm}.leg": 0.1})
+            T, S_ = f"leg.{n}.thigh", f"leg.{n}.shin"
+            if not {T, S_} <= cov:
+                lo, hi = 0.94 if T in cov else -9.0, 1.06 if S_ in cov else 9.0
+                q = sheet(f"leg.{n}", lambda v, n=n, lo=lo, hi=hi: _between(
+                    bone_t(sk, v, f"hip.{n}", f"knee.{n}", f"ankle.{n}"), lo, hi))
+                chains = [chain(rings(sk, x)) for x in (T, S_) if x not in cov]
+                add(f"leg.{n}" if len(chains) == 2 else (S_ if T in cov else T), f"leg.{n}", q, chains, over={f"{nm}.foot": 0.3})
+            if f"foot.{n}" not in cov:
+                add(f"foot.{n}", f"foot.{n}", sheet(f"foot.{n}"), [chain(rings(sk, f"foot.{n}"))])
         for n in SIDES:
             if f"hand.{n}" in cov or geos.get(n) is None:
                 continue
-            wj = f"{nm}.arm.{n}.fore"
+            wj = wrist[n]
             for g in self.garments:
                 if f"arm.{n}.fore" in g.covers and g.sleeve_join:
                     wj = f"{nm}.{g.name}.sleeve.{n}"
             out += hand_surfaces(geos[n], m, name=f"{nm}.hand.{n}", group=f"{nm}.hand.{n}",
-                                 joins=((wj, p[f"wrist.{n}"], 0.14 * hh),))
+                                 joins=((wj, sk.p[f"wrist.{n}"], 0.14 * hh),))
         return out
 
     def surfaces(self, sk, grips=None, t=0.0, history=None, env=()):

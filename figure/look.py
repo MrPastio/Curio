@@ -37,6 +37,8 @@ class Mat:
     line_a: float = 0.92
     line_k: float = 1.0
     name: str = ""
+    soft: float = 0.0  # > 0 — тон по форме (skin.tone): полуширина терминатора; 0 — плоские пятна тени
+    glow: str = None  # цвет кромки тени: свет сквозь кожу
 
 
 @dataclass
@@ -59,9 +61,9 @@ class Light:
 
 
 # Готовые материалы. Тёплый интерьер у огня и лунная ночь.
-SKIN_WARM = Mat("ffd3a3", "e69a6c", "b2604a", "6e2c34", "3b1721", bounce="c47a64", sheen="fff0d6", wrap=0.18, name="skin")
-SKIN_NIGHT = Mat("efe0dc", "c9a7b4", "8a6c8e", "45365c", "1d1830", bounce="8ea4cf", sheen="fff4ea", wrap=0.18, name="skin")
-SKIN_OLD = Mat("f4c39b", "d58c66", "a05544", "5d2a33", "36161f", bounce="b9735f", sheen="ffe9cf", wrap=0.18, name="skin")
+SKIN_WARM = Mat("ffd9b4", "eeab80", "c07460", "74333a", "3b1721", bounce="cf8468", sheen="fff0d6", wrap=0.12, name="skin", soft=0.13, glow="c85a40")
+SKIN_NIGHT = Mat("efe0dc", "c9a7b4", "8a6c8e", "45365c", "1d1830", bounce="8ea4cf", sheen="fff4ea", wrap=0.12, name="skin", soft=0.13, glow="a0587a")
+SKIN_OLD = Mat("f6caa6", "dd9a74", "a55c4a", "5d2a33", "36161f", bounce="bd7a62", sheen="ffe9cf", wrap=0.12, name="skin", soft=0.13, glow="b8503c")
 
 
 def rings(geom):
@@ -200,7 +202,7 @@ def group_frames(projs, cam, light):
     return out
 
 
-def paint_surface(leaf, p, cam, light, all_projs=None, cover=None, frames=None):
+def paint_surface(leaf, p, cam, light, all_projs=None, cover=None, frames=None, front=None):
     s, m = p.surf, p.surf.mat
     if m is None or p.vis is None or p.vis.is_empty:
         return
@@ -213,6 +215,20 @@ def paint_surface(leaf, p, cam, light, all_projs=None, cover=None, frames=None):
         minx, miny, maxx, maxy = region.bounds
         fr = ((minx + maxx) / 2, (miny + maxy) / 2, max(maxx - minx, maxy - miny) / 2 + 1, l2)
     cx, cy, ext, gl = fr
+    if front is not None and m.soft > 0:
+        from . import skin
+        from .visible import GRID, clean
+
+        # Чуть шире видимой области, но не дальше своего силуэта: между соседями не остаётся щелей.
+        body = clean(shapely.intersection(clean(region.buffer(1.5)), clean(p.full.buffer(0.45)), grid_size=GRID))
+        if body is None or body.is_empty:
+            return
+        skin.tone(leaf, p, cam, light, front, body)
+        if s.decor:
+            with clip(leaf, body):
+                for dec in s.decor:
+                    dec(leaf, p, cam, light)
+        return
     # 1. Основа: градиент от света к тени поперёк формы (общий на группу).
     g = grad(cx + gl[0] * ext, cy + gl[1] * ext, cx - gl[0] * ext, cy - gl[1] * ext, m.lit, m.mid, m.mid, m.shade)
     fill(leaf, region.buffer(0.45), g)
@@ -222,7 +238,20 @@ def paint_surface(leaf, p, cam, light, all_projs=None, cover=None, frames=None):
             dec(leaf, p, cam, light)
         if all_projs is not None:
             _occlusion_shadow(leaf, p, all_projs, light, l2, k)
-    _outline(leaf, p, cam, light, l2, k, cover, all_projs)
+
+
+def paint_lines(leaf, p, cam, light, all_projs=None, cover=None, front=None):
+    """Контур поверхности. Рисуется после всех заливок: соседняя форма не съедает половину линии."""
+    if p.surf.mat is None or p.vis is None or p.vis.is_empty:
+        return
+    l2, c3 = screen_light(cam, p, light)
+    k = float(cam.project(c3)[2])
+    if p.surf.mesh is not None:
+        from . import skin
+
+        skin.outline(leaf, p, cam, light, front, line_width(p, k))
+    else:
+        _outline(leaf, p, cam, light, l2, k, cover, all_projs)
 
 
 def _shading(leaf, p, cam, light, L3, l2, k):
@@ -249,7 +278,10 @@ def _shading(leaf, p, cam, light, L3, l2, k):
         if len(line) >= 2:
             streaks.append(line)
     # Мягкость края тени — от толщины формы на экране: палец и бедро в одном кадре выглядят одинаково.
-    rad = float(np.median([np.median(np.linalg.norm(cp.uv - cp.c2[:, None], axis=2).max(axis=1)) for cp in p.chains]))
+    if p.chains:
+        rad = float(np.median([np.median(np.linalg.norm(cp.uv - cp.c2[:, None], axis=2).max(axis=1)) for cp in p.chains]))
+    else:
+        rad = float(np.median([s.r for s in p.surf.sections()])) * k
     soft = float(np.clip(0.18 * rad, 0.8, 30.0))
     # Терминатор — линия уровня освещённости по растру нормалей ближнего слоя поверхности:
     # нормали интерполируются по треугольникам, поэтому граница тени — гладкая кривая, а закрытая
@@ -435,14 +467,29 @@ def paint(leaf, projs, cam, light):
     order = sorted(range(len(projs)), key=lambda i: -projs[i].depth)
     cover = unary_union([p.vis for p in projs if p.vis is not None and not p.vis.is_empty])
     frames = group_frames(projs, cam, light)
+    front = _front(projs, cam)
     for i in order:
-        paint_surface(leaf, projs[i], cam, light, projs, cover, frames)
+        paint_surface(leaf, projs[i], cam, light, projs, cover, frames, front)
+    for i in order:
+        paint_lines(leaf, projs[i], cam, light, projs, cover, front)
+
+
+def _front(projs, cam):
+    """Глубина кадра — только если есть чем её занять: кожа (сетка) или материал с тоном по форме."""
+    need = [p for p in projs if p.surf.mat is not None and p.vis is not None and not p.vis.is_empty
+            and (p.surf.mesh is not None or p.surf.mat.soft > 0)]
+    if not need:
+        return None
+    from .skin import Front
+
+    b = np.array([p.vis.bounds for p in need])
+    return Front(projs, cam, (*b[:, :2].min(axis=0), *b[:, 2:].max(axis=0)))
 
 
 # Волосы и ткани (полутона в духе одобренного кадра: тёплый свет, лиловые тени).
-HAIR_DARK = Mat("6b4a46", "4a3036", "33202c", "1e1220", "140b16", sheen="a77d6c", gloss=0.18, edge=0.35, name="hair")
-HAIR_BROWN = Mat("a56f4f", "7a4b3b", "57323a", "33202c", "1e1220", sheen="d9a27a", gloss=0.2, edge=0.4, name="hair")
-HAIR_GREY = Mat("d9d2d6", "aaa1ad", "7d7189", "4e4660", "2a2236", sheen="ffffff", gloss=0.2, edge=0.5, name="hair")
+HAIR_DARK = Mat("6b4a46", "4a3036", "33202c", "1e1220", "140b16", sheen="a77d6c", gloss=0.18, edge=0.35, name="hair", soft=0.16, wrap=0.05)
+HAIR_BROWN = Mat("a56f4f", "7a4b3b", "57323a", "33202c", "1e1220", sheen="d9a27a", gloss=0.2, edge=0.4, name="hair", soft=0.16, wrap=0.05)
+HAIR_GREY = Mat("d9d2d6", "aaa1ad", "7d7189", "4e4660", "2a2236", sheen="ffffff", gloss=0.2, edge=0.5, name="hair", soft=0.16, wrap=0.05)
 
 
 def surface_line(leaf, p, cam, P3, col, w, a=1.0, tin=0.25, tout=0.25, tol=0.9, prof=None):

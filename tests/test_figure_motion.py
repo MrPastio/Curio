@@ -143,12 +143,18 @@ class Shoulders(unittest.TestCase):
             pose = rig.stand(fig.rig)
             pose.set("elbow.r", bend=145)
             sk = fig.solve(pose)
-            fore = next(s for s in fig.body_surfaces(sk, {}) if s.name == "baba.arm.r.fore")
+            arm = next(s for s in fig.body_surfaces(sk, {}) if s.name.startswith("baba.arm.r"))
+            if sleeve == 0:
+                self.assertEqual(arm.name, "baba.arm.r")  # голая рука — одна сетка, без шва на локте
+                continue
             axis = sk.p["wrist.r"] - sk.p["elbow.r"]
-            u = [(s.c - sk.p["elbow.r"]) @ axis / (axis @ axis) for s in fore.sections()]
-            self.assertGreaterEqual(min(u), minimum)
-            self.assertLess(min(u), minimum + 0.04)
-            self.assertGreaterEqual(max(u), 1)
+            skin = arm.mesh.v[np.unique(arm.mesh.tri)]
+            # Только предплечье: при сгибе 145° плечо лежит рядом, но на нём кожи быть не должно.
+            u = (skin - sk.p["elbow.r"]) @ axis / (axis @ axis)
+            self.assertEqual(arm.name, "baba.arm.r.fore")
+            self.assertGreater(u.min(), minimum - 0.06)
+            self.assertLess(u.min(), minimum + 0.06)
+            self.assertGreater(u.max(), 0.98)
 
 
 class DemoMotion(unittest.TestCase):

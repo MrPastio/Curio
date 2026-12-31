@@ -221,6 +221,7 @@ class Surface:
     over: dict = field(default_factory=dict)  # имя/группа (префикс) → запас, см: эта поверхность лежит поверх той
     shade_blur: float = 0.0  # см: свет и тень по сглаженной форме (стёжка, мех) — без ряби тени на каждом бугорке
     tags: dict = field(default_factory=dict)
+    mesh: object = None  # skin.Sheet: готовая сетка вместо трубок; chains тогда — только сечения для размеров
 
     def over_margin(self, other):
         """Насколько (см) эта поверхность считается ближе другой при равной глубине: волосы поверх
