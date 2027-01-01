@@ -21,7 +21,7 @@
   kne:w    — на колене, согнут на долю w (надколенник, мыщелки); shin, foot, toe — как есть.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import degrees, radians
 
@@ -74,6 +74,10 @@ MUSCLES = (
     M("подмышечная клетчатка", "trunk", [
         ("chest", (11.0, -1.6, 122.0), 2.4, 3.2), ("chest", (12.4, -1.8, 129.0), 2.7, 3.6), ("clav", (15.4, -1.6, 136.0), 3.0, 3.6),
     ], k=2.4, kind=SOFT),
+    # Между рёбрами и широчайшей: рука вверх — прядь отходит вслед за ней, а щели под ней не бывает.
+    M("клетчатка лопатки", "trunk", [
+        ("chest", (10.6, -2.6, 121.0), 2.0, 2.4), ("blade", (12.2, -3.0, 127.5), 2.7, 3.0), ("blade", (14.0, -2.6, 132.5), 2.9, 3.0), ("arm:0", (16.2, -1.6, 135.5), 1.8, 2.0),
+    ], k=3.2, kind=SOFT),
     # Под ключицей у живого человека пологая ямка, а не провал между костью и грудной мышцей.
     M("подключичная клетчатка", "trunk", [
         ("chest", (3.0, 2.4, 141.6), 2.4, 2.2), ("chest", (8.4, 1.8, 141.6), 2.6, 2.6), ("scap", (13.4, 0.4, 141.2), 2.6, 2.6),
@@ -425,6 +429,11 @@ class _Tube:
     cross: tuple = ()  # суставы, через которые проходит мышца (life.crossed)
 
 
+def muscles(b: Build):
+    """Какие объёмы есть у этого человека."""
+    return [m for m in MUSCLES if not (m.sex and m.sex != b.sex or (m.sex == "f" and b.grown == 0))]
+
+
 class Anatomy:
     """Плоть одного телосложения. pose(sk) → Body: поле, кожа по зонам."""
 
@@ -435,12 +444,18 @@ class Anatomy:
         self.rest = rest_positions(b)
         self._scales()
         self.tubes = {z: [] for z in ZONES}
-        for m in MUSCLES:
-            if m.sex and m.sex != b.sex or (m.sex == "f" and b.grown == 0):
-                continue
+        shapes = {}
+        if b.form:
+            from .physique import tubes
+
+            shapes = tubes(b)
+        for m in muscles(b):
             for n in SIDES if m.pair else ("r",):
                 zone = m.zone if m.zone == "trunk" else f"{m.zone}.{n}"
-                self.tubes[zone].append(self._fit(m, n))
+                t = self._fit(m, n)
+                if m.name in shapes:
+                    t = self._shaped(m, t, *shapes[m.name])
+                self.tubes[zone].append(t)
         sk = self.rig.solve(_neutral())
         self._lengths(sk)
 
@@ -483,12 +498,15 @@ class Anatomy:
     @property
     def skin(self):
         """Насколько кожа с жиром сглаживает рельеф: у сухого атлета ~1, у обычного человека ~2."""
-        b = self.build
+        return self._skin(self.build)
+
+    @staticmethod
+    def _skin(b):
         return float(np.clip(3.2 - 1.0 * b.muscle * b.grown + 1.4 * b.fat, 1.3, 4.6))
 
-    def _bulk(self, m, base):
+    def _bulk(self, m, b=None):
         """Множитель толщины по виду ткани."""
-        b = self.build
+        b = b or self.build
         if m.kind == FLESH:
             return (1 + 0.42 * (b.muscle - 1) if b.muscle > 1 else 0.80 + 0.20 * b.muscle) + 0.05 * b.fat
         if m.kind == SOFT:
@@ -514,7 +532,7 @@ class Anatomy:
             du = float(np.linalg.norm(unit(axis) * sc))
             cross = v3(1, 1, 1) if abs(axis[2]) > 0.7 else (v3(0, 1, 0) if abs(axis[0]) > 0.7 else v3(1, 0, 0))
             dv = float(np.linalg.norm(cross * sc) / np.linalg.norm(cross))
-            t = self._bulk(m, base)
+            t = self._bulk(m)
             if base in ("head", "neck") and self.build.sex == "f":
                 t *= 1 - 0.13 * self.build.grown
             at.append(d * flip)
@@ -523,6 +541,17 @@ class Anatomy:
             frames.append(frame)
         k = m.k * self.skin * (0.6 + 0.4 * self.thick)
         return _Tube(m.name, n, tuple(frames), np.array(at), np.array(u), np.array(r), -k if m.carve else k, m.kind == FLESH, 0.0)
+
+    def _shaped(self, m, t, at, r, k):
+        """Объём готовой формы: узлы и толщины сняты с эталона, muscle и fat сдвигают их от нормы."""
+        from .physique import base
+
+        own = base(self.build)
+        q = self._bulk(m) / self._bulk(m, own)
+        g = 1 + (self.build.girth - 1) * (1.0 if m.zone == "trunk" else 0.8)
+        soft = (self.skin / self._skin(own)) ** 0.35  # слияние само добавляет толщины: полный ход съел бы разницу в мышцах
+        flip = v3(SIDES[t.side], 1, 1)
+        return replace(t, at=at * flip * v3(g, g, 1), r=r * q * g, k=float(k * soft * (-1 if m.carve else 1)))
 
     @staticmethod
     def _nodes(t, F):
@@ -559,32 +588,36 @@ class Anatomy:
             a = max(a, life.grip.get(t.side, 0.0))
         return float(1 - (1 - np.clip(a, 0, 1)) * (1 - life.tense))
 
+    def row(self, t, F):
+        """Объём в позе: строки (центр, ось ширины, полуоси) для ядра и радиус слияния."""
+        life = F.sk.life
+        P, U = self._nodes(t, F)
+        r, k = t.r, t.k
+        if t.flesh and len(P) > 2:
+            # Сухожилие не тянется: всё укорочение забирает брюшко, а объём его постоянен.
+            # Тянется мышца вдоль пути через сустав, а сокращается по прямой, как тетива.
+            (path, chord), (path0, chord0) = _span(P), t.rest
+            x = path / path0 if path > path0 else min(path / path0, chord / chord0)
+            belly = max(1 - (1 - x) / BELLY, 0.3)
+            q = float(np.clip(belly**-0.5, 0.8, 1.45))
+            r = r.copy()
+            r[1:-1] *= q
+            if q > 1:  # напряжённое брюшко ещё круглее и подтягивается к началу
+                r[1:-1, 1] *= 1 + ROUND * (q - 1)
+                step = P[:-2] - P[1:-1]
+                d = np.linalg.norm(step, axis=1, keepdims=True)
+                P[1:-1] += step / np.maximum(d, 1e-6) * np.minimum((1 - x) * chord0 * 0.4, d * 0.4)
+        if life is not None:
+            P, r, k = self._alive(t, P, r, k, F.sk)
+        return _curve(P, U, r), k
+
     def pose(self, sk: Skel):
         F = Frames(sk)
-        life = sk.life
         zones = []
         for z in ZONES:
             rows, counts, ks = [], [], []
             for t in self.tubes[z]:
-                P, U = self._nodes(t, F)
-                r, k = t.r, t.k
-                if t.flesh and len(P) > 2:
-                    # Сухожилие не тянется: всё укорочение забирает брюшко, а объём его постоянен.
-                    # Тянется мышца вдоль пути через сустав, а сокращается по прямой, как тетива.
-                    (path, chord), (path0, chord0) = _span(P), t.rest
-                    x = path / path0 if path > path0 else min(path / path0, chord / chord0)
-                    belly = max(1 - (1 - x) / BELLY, 0.3)
-                    q = float(np.clip(belly**-0.5, 0.8, 1.45))
-                    r = r.copy()
-                    r[1:-1] *= q
-                    if q > 1:  # напряжённое брюшко ещё круглее и подтягивается к началу
-                        r[1:-1, 1] *= 1 + ROUND * (q - 1)
-                        step = P[:-2] - P[1:-1]
-                        d = np.linalg.norm(step, axis=1, keepdims=True)
-                        P[1:-1] += step / np.maximum(d, 1e-6) * np.minimum((1 - x) * chord0 * 0.4, d * 0.4)
-                if life is not None:
-                    P, r, k = self._alive(t, P, r, k, sk)
-                row = _curve(P, U, r)
+                row, k = self.row(t, F)
                 rows.append(row)
                 counts.append(len(row))
                 ks.append(k)
@@ -644,6 +677,8 @@ class Anatomy:
                 J = f"{joint}.{m}"
                 c = sk.p[J] + sk.R[_parent(J)] @ (v3(off) * v3(SIDES[m], 1, 1) * self.thick)
                 q = self.thick * (1 + (self.build.girth - 1) * 0.8)
+                if self.build.form and joint == "hip":  # у готовых форм таз полнее: стык нужен шире
+                    r1, r2 = r1 + 3.5, r2 + 4.0
                 out.append((ZONES.index(other), tuple(c), r1 * q, r2 * q, k * q))
         return out
 

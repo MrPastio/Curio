@@ -250,7 +250,14 @@ class Figure:
         self.rig = Rig(self.build)
         self.rig.wear = self.garments
         hl = self.hand_len or self.build.hand * self.build.height
-        self.hands = {n: Hand(hl, n) for n in SIDES}
+        wrist = (1.0, 1.0)
+        if self.build.form:  # у готовых форм предплечье своё: кисть подхватывает его размер
+            from .anatomy import measures
+
+            t, _, w, d = measures(self.build)["arm.fore"][-2]
+            q = Hand(hl).q
+            wrist = tuple(float(np.clip(a / (b * q), 0.9, 1.45)) for a, b in ((w, 2.54), (d, 1.58)))
+        self.hands = {n: Hand(hl, n, wrist) for n in SIDES}
 
     def solve(self, pose):
         return self.rig.solve(pose)

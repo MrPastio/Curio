@@ -288,9 +288,14 @@ def tone(leaf, p, cam, light, front, clip_region):
         c += (_rgb(m.sheen) - c) * spark[..., None]
     fold = np.clip((hollow - 0.10) * 0.9, 0, 0.34)
     if live is not None:
-        fold = np.maximum(fold, 0.42 * live["crease"])
+        # В ямке свет ходит от стенки к стенке и краснеет: пологая вогнутость теплее, а не серее.
+        warm = 0.5 * (shade + _rgb(m.glow or m.shade))
+        c += (warm - c) * (0.7 * fold * (1 - 0.6 * lit))[..., None]
+        fold = 0.52 * live["crease"]
         c = live["through"](c, light)
     c += (deep - c) * fold[..., None]
+    if live is not None and live["hair"].any():
+        c += (_rgb("3a2822") * (0.35 + 0.65 * lit)[..., None] - c) * live["hair"][..., None]
     patch = Leaf(nx, ny, base=np.dstack([np.clip(c[..., ::-1] + 0.5, 0, 255), np.full(d.shape, 255.0)]).astype(np.uint8))
     with clip(leaf, clip_region):
         leaf.stamp(patch, x0, y0)
@@ -321,7 +326,7 @@ def living(p, grid, ok, k, nrm, hollow, lam, cast, k_mid, cam, L):
         n = int(flat.sum())
         w = SM.state(sk, zone or "", derm, {part: np.ones(1)})[0]
         one = np.ones(n)
-        q = {"mel": np.exp(w[4]) * one, "blood": np.exp(w[0]) * one, "oxy": w[1] * one, "height": 0 * one, "drops": 0 * one, "crease": 0 * one}
+        q = {"mel": np.exp(w[4]) * one, "blood": np.exp(w[0]) * one, "oxy": w[1] * one, "height": 0 * one, "drops": 0 * one, "crease": 0 * one, "hair": 0 * one}
         sweat, oil = w[2] * one, w[5] * one
         radius = np.full(ok.shape, 0.8 if part == "fingers" else 2.4)
 
@@ -367,7 +372,7 @@ def living(p, grid, ok, k, nrm, hollow, lam, cast, k_mid, cam, L):
             c = c + (np.minimum(glow, 255) - c) * np.clip(pass_ * back[..., None], 0, 0.75)
         return c
 
-    return {"lam": lam, "reach": reach, "cast": soft, "tint": tint, "shine": shine, "crease": spread(q["crease"]), "through": through}
+    return {"lam": lam, "reach": reach, "cast": soft, "tint": tint, "shine": shine, "crease": spread(q["crease"]), "hair": spread(q["hair"]), "through": through}
 
 
 # ------------------------------------------------------------------ линии

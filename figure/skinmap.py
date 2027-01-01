@@ -200,11 +200,15 @@ def parts(sk, zone, x):
         toe = _s(-1.5, 2.0, (x - p[f"toe.{n}"])[:, 1])
         heel = 0.6 * near(p[f"ankle.{n}"] + v3(0, -4, -5) * h, 2.2)
         return {"toes": np.maximum(toe, heel), "foot": 1 - np.maximum(toe, heel)}
+    # Плечо — уже рука: у стыка с зоной руки тон обязан быть один.
+    sx = p["shoulder.r"][0]
+    arm = _s(sx - 5.0 * h, sx - 1.0 * h, np.abs(x[:, 0])) * _s(-22 * h, -14 * h, x[:, 2] - p["shoulder.r"][2])
     neck = _s(-3.5 * h, 2.0 * h, x[:, 2] - p["neck"][2])
     low = _s(0.5 * h, -8.0 * h, x[:, 2] - p["spine"][2])
     front = _s(-4.0 * h, 2.0 * h, x[:, 1])
     mid = (1 - neck) * (1 - low)
-    return {"neck": neck, "pelvis": (1 - neck) * low, "chest": mid * front, "back": mid * (1 - front)}
+    q = 1 - arm
+    return {"arm": arm, "neck": neck * q, "pelvis": (1 - neck) * low * q, "chest": mid * front * q, "back": mid * (1 - front) * q}
 
 
 # ------------------------------------------------------------------ состояние кожи в вершинах
@@ -418,4 +422,8 @@ def paint(sk, zone, derm, A, k):
         L = float(np.linalg.norm(s0.p[f"{CHAIN[kind][0]}.{n}"] - s0.p[f"{CHAIN[kind][1]}.{n}"])) if kind in ("arm", "leg") else 11.0
         wave = 0.5 + 0.5 * np.cos(2 * np.pi * (t * L / (1.9 if kind == "arm" else 2.6)) + 0.5 * np.sin(x[:, 0] * 0.9))
         crease = gather * wave**5
-    return {"mel": mel, "blood": np.clip(blood, 0.08, 9), "oxy": np.clip(oxy, 0.3, 0.97), "height": height, "drops": drops, "crease": crease}
+    from .relief import draw
+
+    T = draw(sk.build, zone, derm, x, k)
+    return {"mel": mel * T.mel, "blood": np.clip(blood * T.blood, 0.08, 9), "oxy": np.clip(oxy, 0.3, 0.97), "height": height + T.height, "drops": drops,
+            "crease": np.maximum(crease, T.crease), "hair": T.hair}

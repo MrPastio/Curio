@@ -206,6 +206,7 @@ class HandGeo:
     thumb: list  # [пясть, основная, ногтевая]
     grip: Grip
     notes: list
+    cuff: tuple = (1.0, 1.0)  # ширина и толщина запястья к обычным
 
     def to_world(self, q):
         q = np.asarray(q, float) * self.q
@@ -254,8 +255,9 @@ def _segments(name, angles):
 class Hand:
     """Кисть персонажа длиной length см. side — 'r' или 'l'."""
 
-    def __init__(self, length=18.5, side="r"):
+    def __init__(self, length=18.5, side="r", wrist=(1.0, 1.0)):
         self.length = length
+        self.wrist = wrist  # ширина и толщина запястья к обычным
         self.side = side
         self.q = length / REF
         self.m = np.array([1.0 if side == "r" else -1.0, 1.0, 1.0])
@@ -269,7 +271,7 @@ class Hand:
 
     def solve(self, grip: Grip, wrist, R) -> HandGeo:
         notes = []
-        geo = HandGeo(self.side, self.q, v3(wrist), np.asarray(R, float), {}, [], grip, notes)
+        geo = HandGeo(self.side, self.q, v3(wrist), np.asarray(R, float), {}, [], grip, notes, self.wrist)
 
         def world(seg):
             a, b, d, n, r0, r1 = seg
@@ -407,15 +409,17 @@ def palm_chains(geo: HandGeo):
         v = unit(ortho_part(sx, u))
         return Section(c, u * r1 * q, v * r2 * q)
 
+    w, t = geo.cuff  # кисть принимает ширину и толщину своего предплечья и сходит к обычной у пясти
+    k = [(1 + (w - 1) * f, 1 + (t - 1) * f) for f in (1.0, 1.0, 0.72, 0.38, 0.12)]
     mi, mp = v3(MCP["index"]), v3(MCP["pinky"])
     knuckle_u = unit(dw(mi - mp))
     mc = np.mean([v3(MCP[n]) for n in FINGERS], axis=0)
     main = [
-        sec((0.05, 0.04, 1.6), 2.55, 1.61),
-        sec((0.05, 0.06, 0.35), 2.53, 1.55),
-        sec((0.0, 0.08, -0.95), 2.71, 1.59),
-        sec((-0.07, 0.16, -2.2), 3.05, 1.67),
-        sec((-0.12, 0.2, -3.7), 3.48, 1.74),
+        sec((0.05, 0.04, 1.6), 2.55 * k[0][0], 1.61 * k[0][1]),
+        sec((0.05, 0.06, 0.35), 2.53 * k[1][0], 1.55 * k[1][1]),
+        sec((0.0, 0.08, -0.95), 2.71 * k[2][0], 1.59 * k[2][1]),
+        sec((-0.07, 0.16, -2.2), 3.05 * k[3][0], 1.67 * k[3][1]),
+        sec((-0.12, 0.2, -3.7), 3.48 * k[4][0], 1.74 * k[4][1]),
         sec((-0.1, 0.16, -5.6), 3.78, 1.66),
         sec((0.02, 0.12, -7.3), 3.9, 1.50),
         # Линия костяшек: ширина — от края указательного до края мизинца.

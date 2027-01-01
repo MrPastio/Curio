@@ -190,7 +190,8 @@ def scatter(cos, r):
 class Derm:
     """Кожа человека. melanin — доля меланосом (monk(4) — светлая, monk(8) — тёмная), tan — загар
     открытых мест, freckles — веснушки 0…1, moles — сколько родинок, veins — насколько видны вены,
-    oil — жирность (блик), seed — рисунок веснушек и родинок."""
+    oil — жирность (блик), seed — рисунок веснушек и родинок. Следы (relief.py), 0…1: even — ровность
+    тона, blemish — прыщики, hair — волосы на теле, cellulite — бугристость бёдер, striae — растяжки."""
 
     melanin: float = 0.030
     blood: float = REST_BLOOD
@@ -200,6 +201,11 @@ class Derm:
     veins: float = 0.5
     oil: float = 0.5
     seed: int = 3
+    even: float = 0.75
+    blemish: float = 0.0
+    hair: float = 0.0
+    cellulite: float = 0.0
+    striae: float = 0.0
 
 
 def shift(derm, melanin, blood, oxygen, vivid=1.0):

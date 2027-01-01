@@ -174,7 +174,10 @@ class Build:
     shoulders / hips — половина расстояния между плечевыми / тазобедренными суставами,
     hand / foot — длина кисти / стопы в долях роста, girth — множитель толщины тела,
     arms — множитель длины рук, neck — множитель длины шеи, sex — 'm' или 'f' (форма груди и таза),
-    muscle — развитость мышц (1 — обычный взрослый), fat — жир под кожей (0 — сухой, 1 — полный).
+    muscle — развитость мышц (1 — обычный взрослый), fat — жир под кожей (0 — сухой, 1 — полный),
+    slope — насколько плечи ниже обычного, доля роста: без него их высоту задаёт размер головы,
+    form — готовая форма тела (пол, комплекция, ранг) из physique.py; пусто — таблица anatomy.MUSCLES.
+    Руками form не пишут: physique.physique("f", 9, "slim") сразу даёт и кости, и плоть.
     """
 
     height: float = 176.0
@@ -191,6 +194,8 @@ class Build:
     name: str = "man"
     muscle: float = 1.0
     fat: float = 0.15
+    slope: float = 0.0
+    form: tuple = ()
 
     @property
     def head_h(self):
@@ -222,7 +227,7 @@ def rest_positions(b: Build):
     child = float(np.clip((b.heads - 5.5) / 2.0, 0, 1))
     arm_k = (0.93 + 0.07 * child) * b.arms
     hip_z = b.legs * H
-    sh_z = H - 1.47 * hh  # центр плечевого сустава; акромион на 0,16 hh выше
+    sh_z = H - 1.47 * hh - b.slope * H  # центр плечевого сустава; акромион на 0,16 hh выше
     head_z = H - 0.7 * hh
     neck_z = head_z - 0.5 * hh * b.neck  # основание шеи — между C7 и ярёмной ямкой
     chest_z = H - 2.18 * hh

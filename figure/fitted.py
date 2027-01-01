@@ -5,7 +5,10 @@
 от выступа к выступу, вниз от груди и лопаток падает, а не затекает под них (_taut). И держит тело:
 мягкое под ней качается меньше и лежит выше (holds → life.held).
 
-    Fitted("tee", RED, kind="tee")          # tank, tee, crop, shorts, briefs, leggings
+    Fitted("tee", RED, kind="tee")          # tank, tee, crop, bra, shorts, briefs, leggings
+
+Бельё (briefs, bra) кроится по месту на коже в покое (skinmap.rest), а не по плоскостям в кадре:
+кромка — одна гладкая линия в любой позе и на любой комплекции.
 """
 
 from dataclasses import dataclass
@@ -15,22 +18,84 @@ import numpy as np
 from . import anatomy
 from .body import bone_t, chain, rings
 from .cloth import Garment
-from .geom import Y, Z, v3
+from .geom import Y, Z, unit, v3
 from .look import Mat, _open_runs, brush_line
 from .rig import SIDES
 from .skin import Sheet
 
 # Какую долю качания мягкого гасит вещь там, где облегает. Спортивный топ — главная опора: по замерам
 # такие гасят от трети до трёх четвертей хода груди; майка и футболка — примерно как обычный лифчик под ними.
-HOLD = {"crop": 0.55, "tank": 0.28, "tee": 0.17, "long": 0.17, "briefs": 0.20, "shorts": 0.35, "leggings": 0.45}
+HOLD = {"crop": 0.55, "bra": 0.55, "tank": 0.28, "tee": 0.17, "long": 0.17, "briefs": 0.20, "shorts": 0.35, "leggings": 0.45}
 # Ткань поперёк тела: насколько перекрывает ямки (1 — по прямой от выступа к выступу) и как круто может
 # уходить внутрь ниже выступа (см внутрь на см вниз): эластичный топ облегает и снизу, футболка падает.
-SPAN = {"crop": (0.92, 0.62), "tank": (0.92, 0.36), "tee": (0.95, 0.22), "long": (0.95, 0.24)}
+SPAN = {"crop": (0.92, 0.62), "bra": (0.92, 0.62), "tank": (0.92, 0.36), "tee": (0.95, 0.22), "long": (0.95, 0.24)}
 # Жёсткость на изгиб: сколько раз ткань разравнивает мелкий рельеф под собой (мышцы, рёбра, ключицы).
-STIFF = {"crop": 24, "tank": 18, "tee": 30, "long": 30, "briefs": 6, "shorts": 14, "leggings": 5}
+STIFF = {"crop": 24, "bra": 24, "tank": 18, "tee": 30, "long": 30, "briefs": 6, "shorts": 14, "leggings": 5}
 # Низ штанины и рукава — доля костей (0…1 бедро или плечо, 1…2 голень или предплечье).
+CUT = ("briefs", "bra")  # бельё: выкройка по месту на теле в покое
 LEG = {"briefs": 0.02, "shorts": 0.52, "leggings": 1.90}
-ARM = {"tank": None, "crop": None, "tee": 0.46, "long": 1.93}
+ARM = {"tank": None, "crop": None, "bra": None, "tee": 0.46, "long": 1.93}
+
+
+def _smin(a, b, k):
+    """Скруглённый минимум: угол выкройки — дуга, а не излом."""
+    e = np.clip(k - np.abs(a - b), 0, k) / k
+    return np.minimum(a, b) - e * e * k / 4
+
+
+def _place(sk, zone, v):
+    """Место точек у таза на теле в покое: выше сгиба кожу ведёт таз, ниже — бедро, граница — биссектриса
+    сустава. Ответ зависит только от точки, а не от зоны, поэтому куски выкройки сходятся на шве, а
+    у сидящего ткань остаётся на тазу, а не уезжает вместе с бедром."""
+    from .skinmap import _still
+
+    _, _, F0 = _still(sk.build)
+    F, soft = anatomy.Frames(sk), 0.035 * sk.build.height
+
+    def back(name, n):
+        (p, R), (p0, R0) = F(name, n), F0(name, n)
+        return p0 + (v - p) @ (R @ R0.T)
+
+    pelvis = back("pelvis", "r")
+    out = pelvis.copy()
+    for n, s in SIDES.items():
+        hip, knee = sk.p[f"hip.{n}"], sk.p[f"knee.{n}"]
+        w = np.clip(((v - hip) @ unit(unit(knee - hip) - sk.R["pelvis"] @ Z) + soft) / (2 * soft), 0, 1)
+        w = (w * w * (3 - 2 * w))[:, None]
+        on = s * pelvis[:, 0] >= 0 if zone == "trunk" else np.full(len(v), zone == f"leg.{n}")
+        out[on] += ((back("thigh:0", n) - pelvis) * w)[on]
+    return out
+
+
+def briefs_cut(b, x):
+    """Плавки по точкам покоя x: больше нуля — под тканью. Расстояния в см."""
+    H = b.height
+    a, z = np.abs(x[:, 0]), x[:, 2]
+    back = np.clip(0.5 - x[:, 1] / (0.05 * H), 0, 1)
+    back = back * back * (3 - 2 * back)
+    fem = b.sex == "f"
+    hip = b.legs * H
+    top = hip + (0.040 if fem else 0.050) * H - 0.008 * H * (1 - back) * np.exp(-((a / (0.07 * H)) ** 2))
+    crotch = hip - 0.072 * H
+    # Спереди вырез поднимается по паховой складке, сзади ткань накрывает ягодицу.
+    front = crotch + 0.010 * H + (1.02 if fem else 0.66) * np.maximum(a - 0.016 * H, 0) ** 1.0
+    rear = hip - 0.066 * H + (0.36 if fem else 0.16) * np.maximum(a - 0.012 * H, 0)
+    low = np.minimum(front * (1 - back) + rear * back, hip + 0.014 * H)  # на боку остаётся полоса ткани
+    return _smin(top - z, z - low, 0.008 * H)
+
+
+def bra_cut(b, x):
+    """Спортивный топ: лиф, широкие лямки, на спине борцовка."""
+    H = b.height
+    a, z = np.abs(x[:, 0]), x[:, 2]
+    front = np.clip(x[:, 1] / (0.04 * H) + 0.5, 0, 1)
+    front = front * front * (3 - 2 * front)
+    low = z - 0.668 * H
+    neck = 0.757 * H + 0.9 * np.maximum(a - 0.035 * H, 0) - z  # вырез
+    strap = 0.0125 * H - np.abs(a - 0.061 * H)
+    bust = np.maximum(neck, strap)
+    arm = np.interp(z / H, (0.690, 0.715, 0.735, 0.755, 0.80), (0.104, 0.094, 0.083, 0.0755, 0.0735)) * H - a  # пройма
+    return _smin(_smin(bust, arm, 0.008 * H), low, 0.004 * H)
 
 
 @dataclass
@@ -50,7 +115,7 @@ class Fitted(Garment):
         low = self.kind in LEG
         end = (LEG if low else ARM)[self.kind] if self.length is None else self.length
         reach = {"таз": low, "бедро": low and np.clip(end / 0.7, 0, 1), "голень": low and np.clip(end - 1, 0, 1),
-                 "грудь": not low, "живот": not low and self.kind != "crop", "плечо": not low and np.clip((end or 0) / 0.6, 0, 1)}[region]  # fmt: skip
+                 "грудь": not low, "живот": not low and self.kind not in ("crop", "bra"), "плечо": not low and np.clip((end or 0) / 0.6, 0, 1)}[region]  # fmt: skip
         return float(reach) * (HOLD[self.kind] if self.hold is None else self.hold)
 
     def build_order(self):
@@ -66,6 +131,9 @@ class Fitted(Garment):
         hh = sk.build.head_h
         out = []
         # Ткань перекидывается через мелкие ямки: рельеф под ней мягче, чем у кожи.
+        if self.kind in CUT:
+            self._under(out, fig, sk, body)
+            return out
         if self.kind in LEG:
             end = LEG[self.kind] if self.length is None else self.length
             top = sk.p["pelvis"] + sk.R["pelvis"] @ v3(0, 0, (0.16 if self.kind == "briefs" else 0.24) * hh)
@@ -226,12 +294,23 @@ class Fitted(Garment):
                 lay(mid + R @ (v3(sg * 13.0, 3.0, z + 1.5 + slope) * h), mid + R @ (v3(sg * 3.5, 11.0, z - slope) * h), -R[:, 2] * 0.8 * h, 0.75 * crush * k)
         return out
 
+    def _under(self, out, fig, sk, body):
+        from .skinmap import rest
+
+        cut, place = (briefs_cut, _place) if self.kind == "briefs" else (bra_cut, rest)
+        parts = [("trunk", "seat" if self.kind == "briefs" else "body", ["torso"] if self.kind == "briefs" else ["torso", "yoke"])]
+        parts += [(f"leg.{n}", f"leg.{n}", [f"leg.{n}.thigh"]) for n in SIDES] if self.kind == "briefs" else []
+        for zone, part, ring_parts in parts:
+            self._piece(out, fig, sk, body, zone, part, ring_parts, lambda v, z=zone: cut(sk.build, place(sk, z, v)), taut=self.kind == "bra")
+
     def _piece(self, out, fig, sk, body, zone, part, ring_parts, f, taut=False):
         base = Sheet(*body.skin(zone))
         v0, d = self._taut(sk, base.v, base.n, base.tri) if taut else (base.v, np.zeros(len(base.v)))
         v0, n0, form, lift = _iron(v0, base.n, base.tri, STIFF[self.kind])
         hollow = base.hollow * np.clip(1 - (d + lift) / 0.5, 0, 1)  # натянутая ткань складку тела не повторяет
-        cut, edge = Sheet(v0, n0, hollow, base.tri, form).cut(f(v0))
+        whole = Sheet(v0, n0, hollow, base.tri, form)
+        level = f(v0)
+        cut, edge = whole.cut(level)
         if cut.empty:
             return
         # У кромки ткань прижата к телу, дальше держится на свою толщину.
@@ -248,7 +327,9 @@ class Fitted(Garment):
                       group=f"{nm}.{self.name}", mesh=sheet, line_w=0.9 * fig.line_w)
         if taut:
             s.decor.append(_Pulls(self._pulls(sk, v, cut.n), self.mat))
-        s.decor.append(_Hem(v[edge], cut.n[edge], self.trim or self.mat.deep, self.trim is not None))
+        # Строчка чуть отступает от края: на самом краю половину линии съедает граница куска.
+        line, edge = whole.cut(level - 0.14)
+        s.decor.append(_Hem(line.v[edge] + line.form[edge] * self.ease, line.n[edge], self.trim or self.mat.deep, self.trim is not None))
         out.append(s)
 
 
