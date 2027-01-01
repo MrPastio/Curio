@@ -17,19 +17,19 @@ from .props import Ball
 from .reflex import Stage
 
 BALL_R = 14.0
-SECONDS = 12.0
+SECONDS = 12.5
 
 
 @lru_cache(None)
 def take():
     """Дубль считается заново в каждом процессе рендера: сцена и seed те же — движение то же."""
     man = cast()[0]
-    s = Stage(seed=11)
+    s = Stage(seed=5)
     s.floor()
     hero = s.person(man.rig)
     # Мяч в грудь: увидел, закрылся, отступил. Мяч в спину: не увидел, побежал за собой. Тяжёлый в бок: упал и встал.
-    ball = [s.throw(1.2, hero, (20, 430, 120), 820, BALL_R, 3.0), s.throw(3.6, hero, (-40, -520, 120), 1000, BALL_R, 5.0),
-            s.throw(6.4, hero, (520, 60, 110), 1350, BALL_R, 11.0)]
+    ball = [s.throw(1.2, hero, (20, 430, 120), 820, BALL_R, 3.0), s.throw(3.8, hero, (-40, -520, 120), 900, BALL_R, 3.0),
+            s.throw(6.0, hero, (520, 60, 110), 1350, BALL_R, 11.0)]
     return s.run(SECONDS), hero, ball
 
 
@@ -49,7 +49,7 @@ def shot(t):
     turn = 52 - 74 * ease(t / SECONDS)
     cam = orbit((float(at[0]), float(at[1]), 82), 640, turn, 7, lens=LENS, size=(W, H))
     things = [(f"ball{i}", *got) for i, slot in enumerate(balls) if (got := tk.thing(slot, t)) is not None]
-    return cast()[0], tk.skel(hero, t), things, cam
+    return tk.alive(cast()[0], hero, t), tk.skel(hero, t), things, cam
 
 
 def frame(t):

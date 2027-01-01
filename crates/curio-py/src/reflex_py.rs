@@ -3,7 +3,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use reflex::{
     human::{Build, LINKS, NAMES},
     math::{Q, V3, X, Y, Z, v3},
-    mind::Act,
+    mind::{Act, eyes::Task},
     stage,
     world::{Solid, World},
 };
@@ -116,12 +116,13 @@ impl PyWorld {
         Ok(())
     }
 
-    /// Намерения и состояние: скорость ходьбы (см/с), курс, точка взгляда, сила, опьянение, здоровье, вставать ли.
-    #[pyo3(signature = (who, walk=None, heading=None, look=None, strength=None, drunk=None, health=None, rise=None))]
+    /// Намерения и состояние: скорость ходьбы (см/с), курс, точка взгляда, сила, опьянение, здоровье, вставать ли,
+    /// чем занят (rest, talk, read — от этого зависит, как часто моргает).
+    #[pyo3(signature = (who, walk=None, heading=None, look=None, strength=None, drunk=None, health=None, rise=None, task=None))]
     #[allow(clippy::too_many_arguments)]
     fn will(
         &mut self, who: usize, walk: Option<P3>, heading: Option<f64>, look: Option<P3>, strength: Option<f64>, drunk: Option<f64>, health: Option<f64>,
-        rise: Option<bool>,
+        rise: Option<bool>, task: Option<&str>,
     ) -> PyResult<()> {
         self.actor(who)?;
         let mind = self.world.actors[who].mind.as_mut().ok_or_else(|| PyValueError::new_err("reflex: это вещь, а не тело"))?;
@@ -138,6 +139,14 @@ impl PyWorld {
         mind.drunk = drunk.unwrap_or(mind.drunk);
         mind.health = health.unwrap_or(mind.health);
         mind.stubborn = rise.unwrap_or(mind.stubborn);
+        if let Some(t) = task {
+            mind.eyes.task = match t {
+                "rest" => Task::Rest,
+                "talk" => Task::Talk,
+                "read" => Task::Read,
+                _ => return Err(PyValueError::new_err(format!("reflex: нет занятия {t}, есть rest, talk, read"))),
+            };
+        }
         Ok(())
     }
 
@@ -157,6 +166,14 @@ impl PyWorld {
             }
         }
         Ok(())
+    }
+
+    /// Лицо сейчас: где глаза, см, куда смотрят (единичный вектор), насколько сомкнуты веки и насколько страшно, 0…1.
+    fn face(&self, who: usize) -> PyResult<(P3, P3, f64, f64)> {
+        let a = self.actor(who)?;
+        let mind = a.mind.as_ref().ok_or_else(|| PyValueError::new_err("reflex: это вещь, а не тело"))?;
+        let g = mind.eyes.gaze;
+        Ok((cm(a.body.at(reflex::human::HEAD, v3(0.0, 0.08, 0.05))), [g.x, g.y, g.z], mind.eyes.lid, mind.panic))
     }
 
     /// Тело сейчас: действие, звенья (начало в см, поворот), нагрузка на кисти, Н, и доля чужой помощи при подъёме.

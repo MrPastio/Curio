@@ -7,10 +7,11 @@
     stage = Stage()
     stage.floor()
     hero = stage.person(fig.rig, at=(0, 0), heading=0)
-    stage.push(1.0, hero, (0, 420, 0), seconds=0.2)        # через секунду толкнули в спину
+    stage.push(1.0, hero, (0, 200, 0), seconds=0.2)        # через секунду толкнули в спину
     take = stage.run(6.0)                                  # прожить шесть секунд один раз
 
     fig.surfaces(take.skel(hero, t), ...)                  # кадр — по-прежнему функция времени
+    take.alive(fig, hero, t).surfaces(...)                 # то же, но с живым взглядом и морганием
 
 Физика идёт только вперёд, а кадры Curio рисуются в любом порядке и в разных процессах. Поэтому сначала
 снимается дубль (`Take`), потом из него берётся поза на любой момент. Одинаковая сцена с тем же seed даёт
@@ -19,7 +20,8 @@
 Сантиметры, градусы, ньютоны. Оси — как в rig: x вправо, y вперёд, z вверх, heading 90 смотрит на −x.
 """
 
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -118,7 +120,8 @@ class Stage:
 
     # ---------------- события
     def push(self, t, who, force, seconds=0.2, joint="chest"):
-        """Давить на звено силой force, Н. 300 Н в спину — сильный толчок двумя руками."""
+        """Давить на звено силой force, Н. За 0,2 с в спину: 50 Н — качнётся, 150 — сделает шаг-другой,
+        300 — с трудом устоит, 450 — упадёт."""
         self._events.append((float(t), lambda: self._world.push(who.id, joint, list(map(float, force)), float(seconds))))
 
     def hit(self, t, who, impulse, joint="spine"):
@@ -133,7 +136,8 @@ class Stage:
         self._events.append((float(t), lambda: self._world.will(who.id, walk=v, heading=heading)))
 
     def will(self, t, who, **kw):
-        """Прочие намерения: look=(x, y, z), strength, drunk, health 0…1, rise=False — не вставать."""
+        """Прочие намерения: look=(x, y, z), strength, drunk, health 0…1, rise=False — не вставать,
+        task="rest" | "talk" | "read" — чем занят: в разговоре моргают чаще, за чтением реже."""
         self._events.append((float(t), lambda: self._world.will(who.id, **kw)))
 
     def drive(self, t, solid, velocity=(0, 0, 0), spin=(0, 0, 0)):
@@ -146,6 +150,7 @@ class Stage:
         n = int(round(seconds * self.fps)) + 1
         queue = sorted(self._events, key=lambda e: e[0])
         people = [([], [], [], []) for _ in self._cast]
+        faces = [[] for _ in self._cast]
         things = [[] for _ in self._things]
         for k in range(n):
             t = k / self.fps
@@ -157,11 +162,14 @@ class Stage:
                 R.append([r for _, r in links])
                 hands.append(load)
                 act.append(a)
+            for who, track in zip(self._cast, faces):
+                eye, gaze, lid, fear = self._world.face(who.id)
+                track.append((*eye, *gaze, lid, fear))
             for s, track in zip(self._things, things):
                 track.append((np.full(3, np.nan), np.eye(3)) if s is None else tuple(map(np.asarray, self._world.state(s)[1][0])))
             self._world.advance(1 / self.fps)
         frames = {w.id: (np.asarray(P), np.asarray(R), np.asarray(h), a) for w, (P, R, h, a) in zip(self._cast, people)}
-        return Take(self.fps, n, frames, things, {w.id: w.rig for w in self._cast})
+        return Take(self.fps, n, frames, things, {w.id: w.rig for w in self._cast}, {w.id: np.asarray(f) for w, f in zip(self._cast, faces)})
 
 
 def _mix_rot(A, B, t):
@@ -179,6 +187,7 @@ class Take:
     people: dict
     things: list
     rigs: dict
+    faces: dict = field(default_factory=dict)
 
     @property
     def duration(self):
@@ -201,6 +210,22 @@ class Take:
                 out.append([i / self.fps, i / self.fps, a])
             out[-1][1] = (i + 1) / self.fps
         return [tuple(x) for x in out]
+
+    def face(self, who, t):
+        """Лицо: look — точка в мире, на которую смотрит, blink — веки, fear — насколько страшно, 0…1."""
+        i, u = self._at(t)
+        F = self.faces[who.id]
+        f = F[i] * (1 - u) + F[min(i + 1, self.frames - 1)] * u
+        return {"look": tuple(f[:3] + f[3:6] / np.linalg.norm(f[3:6]) * 300.0), "blink": float(f[6]), "fear": float(f[7])}
+
+    def alive(self, fig, who, t):
+        """Та же фигура с глазами этого мига: взгляд приколот к миру, веки моргают."""
+        if fig.head is None or not hasattr(fig.head, "blink"):
+            return fig
+        f = self.face(who, t)
+        out = copy(fig)
+        out.head = replace(fig.head, look=f["look"], blink=f["blink"])
+        return out
 
     def thing(self, slot, t):
         """Вещь: (центр, поворот) или None, пока её не бросили."""

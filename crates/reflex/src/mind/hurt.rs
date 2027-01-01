@@ -34,6 +34,7 @@ impl Mind {
         if link == HEAD {
             self.wake = (self.wake - 1.5 * power).max(0.0);
         }
+        let mut fold = ZERO;
         // Нога или рука ниже места попадания на время отказывает.
         let leg = [0, 1].iter().find(|&&i| [HIP[i], KNEE[i], ANKLE[i], TOE[i]].contains(&link)).copied();
         let arm = [0, 1].iter().find(|&&i| [SHOULDER[i], ELBOW[i], WRIST[i]].contains(&link)).copied();
@@ -43,7 +44,7 @@ impl Mind {
             }
             self.foot[i].trust *= 1.0 - power;
             // Тело оседает на подбитую сторону.
-            self.flinch += b.r[PELVIS].rot(X).flat() * (SIDE[i] * 0.9 * power);
+            fold += b.r[PELVIS].rot(X).flat() * (SIDE[i] * 0.9 * power);
         }
         if let Some(i) = arm {
             for l in [SHOULDER[i], ELBOW[i], WRIST[i]] {
@@ -53,8 +54,9 @@ impl Mind {
         // Тело складывается вокруг места удара.
         let d = j.flat().unit_or(ZERO);
         let low = matches!(link, PELVIS | SPINE);
-        self.flinch = (self.flinch + d * (power * if low { -1.1 } else { 0.5 })).cap(1.3);
-        self.panic = self.panic.max(0.5 * power);
+        fold += d * (power * if low { -1.1 } else { 0.5 });
+        // Кость подкашивается сразу, а вздрагивает тело, когда боль дойдёт до спинного мозга и обратно.
+        self.later.push((self.time + 2.0 * self.nerve.spinal, fold, 0.5 * power));
         let local = b.r[link].inv_rot(at - b.p[link]);
         let hand = match (arm, leg) {
             (Some(i), _) => 1 - i,
@@ -68,6 +70,10 @@ impl Mind {
     }
 
     pub(super) fn ache(&mut self, w: &World, me: usize, h: f64) {
+        for (_, fold, fear) in self.later.extract_if(.., |x| x.0 <= self.time) {
+            self.flinch = (self.flinch + fold).cap(1.3);
+            self.panic = self.panic.max(fear);
+        }
         for x in &mut self.wounds {
             x.t += h;
         }
@@ -90,7 +96,7 @@ impl Mind {
                 }
                 if f.len() > 900.0 {
                     let d = f.flat().unit_or(ZERO);
-                    self.flinch = (self.flinch + d * (f.len() * h * 0.02)).cap(0.8);
+                    self.later.push((self.time + self.nerve.spinal, d * (f.len() * h * 0.02), 0.0));
                 }
             }
         }
@@ -113,12 +119,15 @@ impl Mind {
             // Сзади не видно.
             let seen = b.r[HEAD].rot(Y).dot(-d.unit()) > -0.25;
             if t < 0.7 && miss < 0.8 && seen {
-                let k = smooth(0.7, 0.35, t) * self.vigor() * (1.0 - 0.7 * self.drunk);
+                let k = smooth(0.7, 0.55, t) * self.vigor() * (1.0 - 0.7 * self.drunk);
                 if k > near.0 {
                     near = (k, p);
                 }
             }
         }
+        // Увидел — ещё не закрылся: картинке нужно дойти до рук.
+        self.sight.put(near);
+        let near = *self.sight.ago(self.nerve.visual * (1.0 + 0.4 * self.drunk), h);
         let rate = if near.0 > self.threat.0 { 0.06 } else { 0.30 };
         self.threat.0 += (near.0 - self.threat.0) * (1.0 - (-h / rate).exp());
         if near.0 > 0.0 {

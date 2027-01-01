@@ -6,8 +6,13 @@
 //!
 //! Мышца сустава — привод к целевому углу с жёсткостью, вязкостью и пределом момента. Он считается неявно:
 //! жёсткость входит в матрицу масс, и лёгкая кисть на сильной мышце не взрывается.
+//!
+//! У живого тела (`tissue`) жёсткость делится надвое. Упругость напряжённой мышцы (`tone`) отвечает сразу:
+//! нервы ей не нужны. Всё, что сверх неё, и прямые команды идут через задержку и возбуждение: сила
+//! появляется не в тот миг, когда мозг её захотел.
 
 use crate::math::*;
+use crate::nerve::Tissue;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Joint {
@@ -39,8 +44,12 @@ pub struct Link {
     /// Главные моменты инерции вокруг центра масс, оси звена.
     pub inertia: V3,
     pub range: Range,
-    /// Наибольший момент мышц, Н·м (по осям ребёнка).
+    /// Наибольший момент мышц в сторону плюса и в сторону минуса, Н·м (оси ребёнка). Сгибатели и
+    /// разгибатели не равны: стопу вниз жмут вчетверо сильнее, чем тянут вверх.
     pub power: V3,
+    pub back: V3,
+    /// Упругость сустава без участия нервов, Н·м/рад, у слегка напряжённой мышцы.
+    pub tone: f64,
     /// Собственная вязкость сустава, Н·м·с.
     pub drag: f64,
     pub dof: usize,
@@ -60,11 +69,85 @@ pub struct Drive {
     pub ff: V3,
     /// Доля силы: 1 — здоров, 0 — висит.
     pub force: f64,
+    /// Через сколько секунд мышца узнаёт, что сустав сдвинули. Ноль — движение своё, мозг его предвидит.
+    pub wait: f64,
 }
 
 impl Default for Drive {
     fn default() -> Drive {
-        Drive { q: Q::ID, angle: 0.0, w: ZERO, k: 0.0, d: 0.0, ff: ZERO, force: 1.0 }
+        Drive { q: Q::ID, angle: 0.0, w: ZERO, k: 0.0, d: 0.0, ff: ZERO, force: 1.0, wait: 0.0 }
+    }
+}
+
+/// На сколько растёт упругость с каждым Н·м напряжения: мышца под нагрузкой жёстче.
+const STIFFEN: f64 = 4.0;
+const PAST: usize = 32;
+
+/// Мышцы сустава: команды в пути и пара антагонистов, каждый со своим возбуждением.
+#[derive(Clone)]
+struct Fiber {
+    line: [(Drive, V3); PAST],
+    was: [(Q, f64, V3); PAST],
+    at: usize,
+    set: Drive,
+    up: V3,
+    down: V3,
+    fresh: bool,
+}
+
+impl Default for Fiber {
+    fn default() -> Fiber {
+        Fiber { line: [(Drive::default(), ZERO); PAST], was: [(Q::ID, 0.0, ZERO); PAST], at: 0, set: Drive::default(), up: ZERO, down: ZERO, fresh: true }
+    }
+}
+
+impl Fiber {
+    /// Принять команду, вернуть то, что мышца делает сейчас: упругую часть (`set` с жёсткостью не выше
+    /// собственной) и активный момент. err — ошибка позы между целью и положением.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, cmd: Drive, now: (Q, f64, V3), t: &Tissue, tone: f64, cap: (V3, V3), h: f64, err: impl Fn(&Drive, &(Q, f64, V3)) -> V3) -> (Drive, V3, V3) {
+        if self.fresh {
+            self.was = [now; PAST];
+        }
+        self.at = (self.at + 1) % PAST;
+        self.was[self.at] = now;
+        let own = tone + STIFFEN * (self.up.len() + self.down.len());
+        let over = (1.0 - own / cmd.k.max(1e-9)).max(0.0);
+        let past = &self.was[(self.at + PAST - ((cmd.wait / h).round() as usize).min(PAST - 1)) % PAST];
+        let want = (err(&cmd, past) * cmd.k + (cmd.w - past.2) * cmd.d) * over + cmd.ff;
+        let clip = |x: f64, a: f64, b: f64| x.clamp(-b.max(0.0), a.max(0.0));
+        let clip = |w: V3| v3(clip(w.x, cap.0.x, cap.1.x), clip(w.y, cap.0.y, cap.1.y), clip(w.z, cap.0.z, cap.1.z));
+        let want = clip(want);
+        let wish = clip(err(&cmd, &now) * cmd.k + (cmd.w - now.2) * cmd.d + cmd.ff);
+        if self.fresh {
+            self.line = [(cmd, want); PAST];
+            self.set = cmd;
+            (self.up, self.down) = (want.max0(), (-want).max0());
+            self.fresh = false;
+        }
+        self.line[self.at] = (cmd, want);
+        let (c, u) = self.line[(self.at + PAST - ((t.emd / h).round() as usize).min(PAST - 1)) % PAST];
+        let (rise, fall) = (1.0 - (-h / t.rise).exp(), 1.0 - (-h / t.fall).exp());
+        let go = |a: f64, u: f64| a + (u - a) * if u > a { rise } else { fall };
+        let (p, m) = (u.max0(), (-u).max0());
+        self.up = v3(go(self.up.x, p.x), go(self.up.y, p.y), go(self.up.z, p.z));
+        self.down = v3(go(self.down.x, m.x), go(self.down.y, m.y), go(self.down.z, m.z));
+        let s = &mut self.set;
+        s.q = s.q.slerp(c.q, rise).unit();
+        s.angle += (c.angle - s.angle) * rise;
+        s.w = s.w.lerp(c.w, rise);
+        s.k = go(s.k, c.k);
+        s.d = go(s.d, c.d);
+        let soft = (own / s.k.max(1e-9)).min(1.0);
+        // Чем быстрее мышца укорачивается, тем слабее тянет, а на пределе скорости не тянет вовсе. Без этого
+        // опоздавшая сила раскручивала бы сорвавшуюся руку, вместо того чтобы её тормозить.
+        let act = self.up - self.down;
+        let slow = |x: f64, w: f64, a: f64, b: f64| {
+            let fade = if x * w > 0.0 { (1.0 - w.abs() / t.quick).max(0.0) } else { 1.0 };
+            x.clamp(-b.max(0.0) * fade, a.max(0.0) * fade)
+        };
+        let act = v3(slow(act.x, now.2.x, cap.0.x, cap.1.x), slow(act.y, now.2.y, cap.0.y, cap.1.y), slow(act.z, now.2.z, cap.0.z, cap.1.z));
+        (Drive { k: s.k * soft, d: s.d * soft, ..*s }, act, wish)
     }
 }
 
@@ -110,8 +193,16 @@ pub struct Body {
     pub bias: Vec<f64>,
     l: Vec<f64>,
     inv: Vec<f64>,
-    /// Момент мышц на прошлом шаге — для замеров усталости и тестов.
+    /// Какую часть `bias` создали чужие силы. Мышцы о них ещё не знают.
+    pub alien: Vec<f64>,
+    /// Момент мышц на прошлом шаге — для замеров усталости и тестов, и его активная часть.
     pub torque: Vec<f64>,
+    pub active: Vec<f64>,
+    /// Момент, который мышце только что велели дать: силой он станет позже.
+    pub wish: Vec<f64>,
+    /// Живая ткань. None — мышцы отвечают мгновенно: вещи, кукла, опыты с физикой.
+    pub tissue: Option<Tissue>,
+    fiber: Vec<Fiber>,
 }
 
 impl Body {
@@ -162,7 +253,12 @@ impl Body {
             bias: vec![0.0; n],
             l: vec![0.0; n * n],
             inv: vec![0.0; n],
+            alien: vec![0.0; n],
             torque: vec![0.0; n],
+            active: vec![0.0; n],
+            wish: vec![0.0; n],
+            tissue: None,
+            fiber: vec![Fiber::default(); k],
         }
     }
 
@@ -178,6 +274,8 @@ impl Body {
             inertia,
             range: Range::None,
             power: ZERO,
+            back: ZERO,
+            tone: 0.0,
             drag: 0.0,
             dof: 0,
             n: 6,
@@ -287,6 +385,18 @@ impl Body {
             let (fn_, ff) = mom(aw, av);
             frc[i] = (fn_ + w.cross(ln) + v.cross(lf), ff + w.cross(lf));
         }
+        self.alien.fill(0.0);
+        let mut alien = std::mem::take(&mut self.alien);
+        for &(i, at, f) in &self.push {
+            self.transpose(i, at, f, ZERO, &mut alien);
+        }
+        for &(i, t) in &self.twist {
+            self.transpose(i, o, ZERO, t, &mut alien);
+        }
+        for x in &mut alien {
+            *x = -*x;
+        }
+        self.alien = alien;
         for &(i, at, f) in &self.push {
             frc[i].0 -= (at - o).cross(f);
             frc[i].1 -= f;
@@ -320,6 +430,11 @@ impl Body {
         }
     }
 
+    /// Инерция по координатам a и b одной цепочки: сколько момента нужно, чтобы разогнать всё, что ниже по ней.
+    pub fn inertia(&self, a: usize, b: usize) -> f64 {
+        self.m[a.max(b) * self.n + a.min(b)]
+    }
+
     fn pos_vel(&self) -> V3 {
         v3(self.v[0], self.v[1], self.v[2])
     }
@@ -344,39 +459,52 @@ impl Body {
             rhs[d] -= h * self.bias[d];
         }
         self.l.copy_from_slice(&self.m);
+        let mut fiber = std::mem::take(&mut self.fiber);
         for i in 0..self.links.len() {
             let l = &self.links[i];
             let (d, dr) = (l.dof, self.drive[i]);
+            let (cap, back) = (l.power * dr.force, l.back * dr.force);
             match l.joint {
                 Joint::Free => {}
                 Joint::Ball => {
-                    let e = self.q[i].conj().mul(dr.q).log();
                     let w = v3(self.v[d], self.v[d + 1], self.v[d + 2]);
+                    let now = (self.q[i], 0.0, w);
+                    let err = |c: &Drive, x: &(Q, f64, V3)| x.0.conj().mul(c.q).log();
+                    // Без живой ткани команда и есть сила.
+                    let (dr, act, wish) = self.tissue.map_or((dr, dr.ff, ZERO), |t| fiber[i].run(dr, now, &t, l.tone, (cap, back), h, err));
+                    let e = err(&dr, &now);
                     // Момент, который мышца хотела бы дать в конце шага; выше предела она слабеет целиком.
-                    let want = (e - w * h) * dr.k + (dr.w - w) * dr.d + dr.ff;
-                    let p = l.power * dr.force;
-                    let over = (want.x / p.x.max(1e-6)).abs().max((want.y / p.y.max(1e-6)).abs()).max((want.z / p.z.max(1e-6)).abs());
+                    let want = (e - w * h) * dr.k + (dr.w - w) * dr.d + act;
+                    let over = (0..3).map(|a| (want.get(a) / if want.get(a) > 0.0 { cap.get(a) } else { back.get(a) }.max(1e-6)).abs()).fold(0.0, f64::max);
                     let s = if over > 1.0 { 1.0 / over } else { 1.0 };
                     let (k, dd) = (dr.k * s, dr.d * s);
-                    let t = e * k + dr.w * dd + dr.ff * s;
+                    let t = e * k + dr.w * dd + act * s;
                     for a in 0..3 {
                         rhs[d + a] += h * t.get(a);
                         self.l[(d + a) * n + d + a] += h * (dd + l.drag) + h * h * k;
                         self.torque[d + a] = want.get(a) * s;
+                        self.active[d + a] = act.get(a) * s;
+                        self.wish[d + a] = wish.get(a);
                     }
                 }
                 Joint::Hinge(_) => {
-                    let e = dr.angle - self.angle[i];
                     let w = self.v[d];
-                    let want = (e - w * h) * dr.k + (dr.w.x - w) * dr.d + dr.ff.x;
-                    let lim = if want > 0.0 { l.power.x } else { l.power.y } * dr.force;
+                    let now = (Q::ID, self.angle[i], X * w);
+                    let err = |c: &Drive, x: &(Q, f64, V3)| X * (c.angle - x.1);
+                    let (dr, act, wish) = self.tissue.map_or((dr, dr.ff, ZERO), |t| fiber[i].run(dr, now, &t, l.tone, (X * cap.x, X * back.x), h, err));
+                    let e = dr.angle - self.angle[i];
+                    let want = (e - w * h) * dr.k + (dr.w.x - w) * dr.d + act.x;
+                    let lim = if want > 0.0 { cap.x } else { back.x };
                     let s = (lim / want.abs().max(1e-9)).min(1.0);
-                    rhs[d] += h * s * (e * dr.k + dr.w.x * dr.d + dr.ff.x);
+                    rhs[d] += h * s * (e * dr.k + dr.w.x * dr.d + act.x);
                     self.l[d * n + d] += h * (dr.d * s + l.drag) + h * h * dr.k * s;
                     self.torque[d] = want * s;
+                    self.active[d] = act.x * s;
+                    self.wish[d] = wish.x;
                 }
             }
         }
+        self.fiber = fiber;
         self.factor();
         self.solve(&mut rhs);
         self.v.copy_from_slice(&rhs[..n]);

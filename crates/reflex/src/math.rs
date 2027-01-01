@@ -95,6 +95,10 @@ impl V3 {
     }
     /// Проекция на пол.
     #[inline]
+    /// Только то, что больше нуля.
+    pub fn max0(self) -> V3 {
+        v3(self.x.max(0.0), self.y.max(0.0), self.z.max(0.0))
+    }
     pub fn flat(self) -> V3 {
         v3(self.x, self.y, 0.0)
     }

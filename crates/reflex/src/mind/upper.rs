@@ -66,23 +66,13 @@ impl Mind {
             dr.q = bend.mul(Q::about(X, breath));
             dr.k = k;
             dr.d = d;
+            dr.wait = self.nerve.spinal;
             if low {
                 dr.ff = dr.ff * 0.0;
             }
         }
         // Голова держит горизонт и смотрит туда, где интересно или страшно.
-        let mut gaze = Q::about(Z, yaw).rot(Y);
-        let eye = b.at(HEAD, v3(0.0, 0.08, 0.05));
-        if let Some(t) = self.look {
-            gaze = (t - eye).unit_or(gaze);
-        }
-        if self.threat.0 > 0.2 {
-            gaze = (self.threat.1 - eye).unit_or(gaze);
-        }
-        if self.panic > 0.4 && self.act != Act::Down {
-            let to = self.sense.com + self.vf.flat() * 0.6;
-            gaze = gaze.lerp((to.with_z(self.sense.floor) - eye).unit_or(gaze), 0.5 * self.panic).unit();
-        }
+        let gaze = self.eyes.face;
         let side = Z.cross(-gaze).unit_or(chest.rot(X));
         let face = Q::from_mat(&M3::from_cols(side, side.cross(gaze).cross(side).unit(), side.cross(gaze)));
         let mut want = chest.conj().mul(face).log();

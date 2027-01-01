@@ -26,14 +26,8 @@ pub struct Rise {
     wait: f64,
 }
 
-impl Rise {
-    fn feet(&self, t: f64) -> V3 {
-        self.foot[0].lerp(self.foot[1], t)
-    }
-}
-
-/// Собраться на четвереньки, перенести вес на стопы, выпрямиться, с.
-const PLAN: [f64; 3] = [0.95, 1.50, 2.45];
+/// Собраться на четвереньки, вынести ногу вперёд, выпрямиться через выпад, с.
+const PLAN: [f64; 3] = [0.95, 1.90, 2.95];
 
 impl Mind {
     /// Ход подъёма для замеров: время, ведущая нога, ожидание, высота.
@@ -63,19 +57,20 @@ impl Mind {
         let p = b.p[PELVIS];
         // Следующее движение начинается, когда удалось предыдущее: сначала четвереньки, потом вес на стопах.
         let prone = b.r[PELVIS].rot(Y).z < -0.45 && p.z - floor > 0.8 * knee;
-        let over = self.foot.iter().all(|f| f.load > 60.0) && (p - r.feet(0.5)).dot(f) < 0.16;
+        let over = self.foot[r.lead].load > 90.0 && (b.p[ANKLE[r.lead]] - p).dot(f) > 0.05;
         let stuck = !prone && (PLAN[0]..PLAN[0] + 0.1).contains(&t) || !over && (PLAN[1]..PLAN[1] + 0.1).contains(&t);
         r.wait += if stuck { h } else { 0.0 };
         if !stuck || r.wait > 0.45 {
             r.t += pace;
         }
         let a = smooth(0.15, PLAN[0], t);
-        let s = smooth(PLAN[0], PLAN[1], t);
+        let s = smooth(PLAN[0], PLAN[0] + 0.6, t);
         let e = smooth(PLAN[1], PLAN[2], t);
-        r.pitch = mix(mix(1.30, 1.00, s), 0.08, e);
+        // Чтобы вынести ногу, корпус сперва поднимают с рук: согнутому бедру иначе некуда идти.
+        r.pitch = mix(mix(1.30, 0.35, s), 0.08, e);
         r.curl = mix(0.10, 0.18, s) * (1.0 - e);
         let tall = self.man.leg() + self.man.sole;
-        r.high = floor + mix(mix(0.15, knee + 0.07, a), mix(knee + 0.16, tall * 0.985, e), s);
+        r.high = floor + mix(mix(0.15, knee + 0.07, a), mix(knee + 0.25, tall * 0.985, e), s);
         let goal = Q::about(Z, r.yaw).mul(Q::about(X, -r.pitch));
         // С колен таз уходит назад и вверх, на стопы, которые уже стоят на носках.
         if t < PLAN[0] {
@@ -84,10 +79,16 @@ impl Mind {
                 r.foot[i] = r.at + right * (SIDE[i] * (self.man.hip + 0.03)) - f * (knee * 0.86 - lead);
             }
         }
-        let at = r.at.lerp(r.feet(0.5) - f * 0.13, s).lerp(r.feet(0.5) + f * 0.02, e);
+        // Ведущая нога выходит вперёд и встаёт всей стопой под тело; вторая пока на колене.
+        let under = p.flat() + right * (SIDE[r.lead] * (self.man.hip + 0.05)) + f * 0.24;
+        let out_ = smooth(PLAN[0] + 0.15, PLAN[0] + 0.75, t);
+        // Тазу место между стопами, ближе к передней.
+        let main = if t > PLAN[1] { b.p[ANKLE[r.lead]] } else { under };
+        let mid = b.p[ANKLE[1 - r.lead]].lerp(main, 0.72).flat();
+        let at = r.at.lerp(mid - f * 0.06, s).lerp(mid + f * 0.04, e);
 
         // Помощь тазу: поднять на четвереньки, перенести вес на стопы и отпустить, когда ноги взяли его сами.
-        let help = mix(1.0, 0.30, smooth(PLAN[1], PLAN[1] + 0.5, t)) * (1.0 - smooth(PLAN[2] - 0.30, PLAN[2] + 0.1, t));
+        let help = mix(1.0, 0.30, smooth(PLAN[1], PLAN[1] + 0.5, t)) * (1.0 - smooth(PLAN[2] - 0.10, PLAN[2] + 0.5, t));
         // Не вышло с первого раза — в следующий помощь больше.
         r.lift = (0.85 + 0.15 * self.tries as f64).min(1.3) * help;
         let v = b.vel_at(PELVIS, p);
@@ -113,14 +114,17 @@ impl Mind {
             self.lean = ZERO;
             for i in 0..2 {
                 let hip = b.at(PELVIS, v3(SIDE[i] * self.man.hip, 0.0, 0.0));
-                // Носок подвёрнут, пятка опускается, когда таз приходит на стопы.
-                let heel = mix(1.25, 0.0, smooth(0.35, 1.0, s));
+                // Носок подвёрнут; у ведущей ноги стопа ложится на пол целиком.
+                let lead = i == r.lead;
+                let heel = if lead { mix(1.25, 0.0, smooth(0.1, 0.7, out_)) } else { 1.25 };
                 let tuck = self.man.foot * 0.48 * heel.sin() - self.man.sole * (1.0 - heel.cos());
-                let under = w.ground(r.foot[i], p.z.max(floor + 0.3)).map_or(floor, |g| g.0).max(floor - 0.45);
-                let to = r.foot[i].with_z(under + self.man.sole + tuck.max(0.0) * 0.75);
+                let spot = if lead { r.foot[i].lerp(under, out_) } else { r.foot[i] };
+                let ground = w.ground(spot, p.z.max(floor + 0.3)).map_or(floor, |g| g.0).max(floor - 0.45);
+                let hop = if lead { 0.08 * (std::f64::consts::PI * out_.powf(0.7)).sin().max(0.0) } else { 0.0 };
+                let to = spot.with_z(ground + self.man.sole + tuck.max(0.0) * 0.75 + hop);
                 let foot = face.mul(Q::about(X, -heel));
-                let (q, bend, _, _) = leg_ik(&self.man, hip, b.r[PELVIS], to, foot, f + right * (SIDE[i] * 0.25) - Z * ((1.0 - s) * 0.8));
-                let k = mix(90.0, 320.0, a);
+                let (q, bend, _, _) = leg_ik(&self.man, hip, b.r[PELVIS], to, foot, f + right * (SIDE[i] * 0.25) - Z * if lead { (1.0 - out_) * 0.8 } else { 0.8 });
+                let k = if lead { mix(90.0, 520.0, a) } else { mix(90.0, 320.0, a) };
                 out.drive[HIP[i]] = Drive { q, k, d: 0.08 * k, ..Drive::default() };
                 out.drive[KNEE[i]] = Drive { angle: bend, k: 0.6 * k, d: 0.05 * k, ..Drive::default() };
                 out.drive[ANKLE[i]] = Drive { q: b.r[KNEE[i]].conj().mul(foot), k: 45.0, d: 3.0, ..Drive::default() };
@@ -133,12 +137,14 @@ impl Mind {
             r.palm[i] = at.with_z(w.ground(at, s0.z).map_or(floor, |g| g.0).max(floor - 0.45) + 0.06);
         }
         // Ноги под телом и почти прямые — дальше это обычное равновесие, с правом шагнуть.
-        let tall_enough = self.sense.high > if self.sense.margin < 0.0 { 0.70 } else { 0.80 };
-        if t > PLAN[1] + 0.25 && tall_enough && self.sense.tilt < 0.85 {
+        let steady = self.sense.tilt < 0.85 && self.sense.high > if self.sense.margin > 0.0 { 0.84 } else { 0.92 };
+        // Отпускать на ходу нельзя: разогнавшийся корпус опрокинет назад.
+        let quiet = self.sense.vel.flat().len() < 0.35 && self.sense.tilt < 0.45 || t > PLAN[2] + 0.5;
+        if t > PLAN[1] + 0.25 && steady && quiet {
             r.done = true;
             self.panic = self.panic.max(0.25);
             self.hopeless = -0.35;
-            self.need = self.genes.react;
+            self.need = self.nerve.decide;
             self.rest = 0.0;
         }
         r.failed = t > PLAN[2] + 1.2;
@@ -150,7 +156,7 @@ impl Mind {
         let chest = b.r[CHEST];
         let pole = chest.rot(X) * (SIDE[i] * 0.5) - chest.rot(Z) * 0.6;
         let s = smooth(PLAN[0], PLAN[1], r.t);
-        let e = smooth(PLAN[1] + 0.15, PLAN[2], r.t);
+        let e = smooth(PLAN[1] + 0.15, PLAN[2], r.t).max(if i == r.lead { 0.0 } else { 0.85 * s });
         let mut a = self.reach_arm(b, i, r.palm[i], pole, 120.0);
         a.wrist = self.palm_on(b, i, Z, Q::about(Z, r.yaw).rot(Y));
         // Рука со стороны ведущей ноги переходит на колено.

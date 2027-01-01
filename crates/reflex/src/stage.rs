@@ -50,6 +50,7 @@ pub fn person(w: &mut World, build: Build, at: V3, yaw: f64, seed: u64) -> usize
     for f in &mut m.foot {
         f.yaw = yaw;
     }
+    b.tissue = Some(m.nerve.tissue);
     let mut a = Actor::thing(b, geoms);
     a.mind = Some(Box::new(m));
     w.actors.push(a);

@@ -11,8 +11,8 @@ fn landing(z: f64, vz: f64, g: f64) -> f64 {
 impl Mind {
     /// Руки к месту удара. Чем ближе пол, тем сильнее защита перевешивает всё остальное.
     pub(super) fn brace_arms(&mut self, b: &Body, h: f64) -> [Option<Arm>; 2] {
-        let chest = b.c[CHEST];
-        let v = b.vel_at(CHEST, chest);
+        // Решает по тому, что дошло; куда тянуться, знает точно: своё плечо мозг чувствует и в падении.
+        let (chest, _, v) = self.seen.chest;
         let high = chest.z - self.sense.below;
         let t = landing(high - 0.35, v.z, if self.act == Act::Air { G } else { 7.0 });
         // Руки идут вниз ещё до падения — как только стало ясно, что ногами уже не поймать.
@@ -48,8 +48,8 @@ impl Mind {
     }
 
     /// Ноги, которые уже не догонят: согнуть, чтобы сложиться, а не упасть столбом.
-    pub(super) fn tumble(&mut self, b: &Body, out: &mut Limb) {
-        let fwd = b.r[CHEST].rot(Y);
+    pub(super) fn tumble(&mut self, out: &mut Limb) {
+        let fwd = self.seen.chest.1.rot(Y);
         let back = smooth(-0.2, 0.6, fwd.z);
         for i in 0..2 {
             let sway = 0.18 * (self.sway[i] - 3.1).signum();

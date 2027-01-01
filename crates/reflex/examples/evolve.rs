@@ -1,73 +1,94 @@
-//! Отбор рефлексов. Популяция наборов коэффициентов переживает одинаковые серии толчков; следующая
-//! строится вокруг лучших (диагональный CMA-ES). Запуск: `evolve [поколений] [файл]`.
+//! Отбор рефлексов. Популяция наборов коэффициентов проходит одинаковые серии опытов; следующая строится
+//! вокруг лучших (диагональный CMA-ES). Лучший — не самый стойкий, а самый похожий на человека: слабый
+//! толчок держит на месте, от среднего делает шаг, от сильного два-три. Задержки отбору не подвластны.
+//! Запуск: `evolve [поколений] [файл]`.
 
-use reflex::human::*;
 use reflex::math::*;
 use reflex::mind::*;
-use reflex::world::*;
+use reflex::trial::*;
 
-const H: f64 = 1.0 / 240.0;
-
-pub fn trial(g: &Genes, ang: f64, newton: f64, dur: f64, seed: u64) -> f64 {
-    let mut w = World::new().floor();
-    let (b, geoms, h) = human(MAN);
-    let mut a = Actor::thing(b, geoms);
-    let mut m = Mind::new(h, seed);
-    m.genes = g.clone();
-    a.mind = Some(Box::new(m));
-    w.actors.push(a);
-    let d = v3(-ang.sin(), ang.cos(), 0.0);
-    let total = 4.5;
-    let (mut settle, mut tilt, mut effort, mut jerk, mut n) = (total, 0.0f64, 0.0, 0.0, 0.0);
-    let mut last = vec![0.0; 64];
-    for i in 0..(total / H) as usize {
-        let t = i as f64 * H;
-        if (0.4..0.4 + dur).contains(&t) {
-            let b = &mut w.actors[0].body;
-            let at = b.at(CHEST, v3(0.0, 0.0, 0.1));
-            b.push.push((CHEST, at, d * newton));
-        }
-        w.step(H);
-        let b = &w.actors[0].body;
-        let m = w.actors[0].mind.as_ref().unwrap();
-        if !b.sane() {
-            return 40.0;
-        }
-        if b.p[PELVIS].z < 0.55 || m.sense.tilt > 1.35 {
-            return 9.0 + (total - t) * 2.0;
-        }
-        tilt = tilt.max(m.sense.tilt);
-        let quiet = m.sense.margin > 0.015 && m.swing.is_none() && b.com_vel().len() < 0.12;
-        if !quiet {
-            settle = total;
-        } else if settle == total {
-            settle = t;
-        }
-        for (d, t) in b.torque.iter().enumerate().skip(6) {
-            effort += (t / 150.0).powi(2);
-            jerk += ((t - last[d]) / 150.0).abs();
-            last[d] = *t;
-        }
-        n += 1.0;
+/// Насколько опыт непохож на то, что делают люди. Ноль — не отличить.
+fn strange(g: &Genes, what: Try, seed: u64) -> f64 {
+    let total = match what {
+        Try::Push { dur, .. } if dur > 1.0 => 2.6,
+        // Долго: иначе отбор не увидит, что тело устояло, но полминуты топчется на месте.
+        Try::Push { .. } => 9.0,
+        Try::Rise(_) => 8.0,
+        Try::Walk(_) => 5.0,
+        Try::Deck => 9.0,
+        _ => 3.0,
+    };
+    let o = run(what, seed, total, |m| m.genes = g.clone());
+    if o.broke {
+        return 30.0;
     }
-    let b = &w.actors[0].body;
-    let m = w.actors[0].mind.as_ref().unwrap();
-    let end = if settle >= total - 0.3 { 2.0 } else { 0.0 };
-    0.7 * settle + end + 0.10 * m.steps as f64 + 0.30 * b.p[0].flat().len() + 1.2 * tilt + 0.35 * effort / n + 6.0 * jerk / n
+    // Упасть — чем раньше, тем хуже: так у отбора есть наклон, по которому можно спускаться.
+    let fall = |price: f64| o.fell.map_or(0.0, |t| price * (1.0 + (1.0 - t / total).max(0.0)));
+    let extra = |most: u32| o.steps.saturating_sub(most) as f64;
+    let manner = 0.35 * o.effort + 6.0 * o.jerk + 0.5 * o.tilt + if matches!(what, Try::Push { .. } | Try::Lean(_)) { 0.5 * o.settle } else { 0.5 };
+    manner
+        + match what {
+            Try::Push { chest, deg, n, dur } => {
+                let x = n / BW / step_threshold(chest, deg, dur);
+                if x < 0.85 {
+                    // Слабый толчок держат на месте.
+                    fall(12.0) + 1.5 * extra(0).min(3.0)
+                } else if x < 2.2 {
+                    fall(10.0) + 0.6 * extra(1) + if x > 1.25 && o.steps == 0 { 1.0 } else { 0.0 }
+                } else {
+                    // Сильный: два-три шага, а на пределе можно и упасть.
+                    fall(mix(8.0, 1.0, smooth(2.4, 3.6, x))) + 0.5 * extra(2)
+                }
+            }
+            // Молодые мужчины восстанавливаются одним шагом до 32°, без запрета чаще делают два.
+            Try::Lean(d) => fall(if d < 31.0 { 9.0 } else { 3.0 }) + 0.6 * extra(2),
+            Try::Platform { .. } => fall(8.0) + 0.5 * extra(2),
+            Try::Walk(v) => fall(14.0) + 2.0 * (v * total * 0.8 - o.gone.y).max(0.0) + 2.0 * o.gone.x.abs(),
+            Try::Deck => fall(10.0) + 0.3 * extra(4),
+            // Упал, встал с первого раза и больше не падает.
+            Try::Rise(_) => fall(7.0) + 2.5 * o.falls.saturating_sub(1) as f64,
+            // Центр масс стоящего гуляет на 3–6 мм.
+            Try::Still => fall(20.0) + 2.0 * extra(0) + 120.0 * ((o.sway[0] - 0.006).max(0.0) + (o.sway[1] - 0.005).max(0.0)),
+        }
 }
 
-pub fn score(g: &Genes, round: u64) -> (f64, f64) {
+/// Набор опытов одного поколения.
+fn day(round: u64) -> Vec<(Try, u64)> {
     let mut r = Rng::new(round);
-    let (mut s, mut up, mut n) = (0.0, 0.0, 0.0);
-    for k in 0..24 {
-        let ang = (k as f64 + r.range(-0.4, 0.4)) / 12.0 * std::f64::consts::TAU;
-        let (f, d) = if k % 4 == 3 { (r.range(500.0, 1300.0), 0.05) } else { (r.range(110.0, 430.0), 0.2) };
-        let x = trial(g, ang, f, d, k);
-        s += x;
-        up += (x < 9.0) as u8 as f64;
-        n += 1.0;
+    let mut v = vec![];
+    for k in 0..12u64 {
+        let deg = (k as f64 + r.range(-0.4, 0.4)) / 12.0 * 720.0;
+        let (n, dur) = if k % 5 == 4 { (r.range(350.0, 1500.0), 0.05) } else { (r.range(60.0, 430.0), 0.2) };
+        v.push((Try::Push { chest: true, deg, n, dur }, k));
     }
-    (s / n, up / n)
+    for (k, chest) in [(0u64, true), (1, false), (2, true), (3, false)] {
+        let deg = [0.0, 0.0, 180.0, 90.0][k as usize];
+        let n = step_threshold(chest, deg, 1.5) * BW * r.range(0.6, 0.84);
+        v.push((Try::Push { chest, deg, n, dur: 1.5 }, k));
+    }
+    for k in 0..4 {
+        v.push((Try::Lean([12.0, 19.0, 25.0, 31.0][k as usize] + r.range(-3.0, 1.0)), k));
+    }
+    v.push((Try::Platform { deg: r.range(0.0, 360.0), a: r.range(1.5, 3.0) }, 1));
+    for k in 0..3 {
+        v.push((Try::Walk([0.8, 1.0, 1.25][k as usize] + r.range(-0.1, 0.1)), round % 5 + k));
+    }
+    v.push((Try::Deck, round % 5));
+    v.push((Try::Still, round % 5));
+    for k in 0..2 {
+        v.push((Try::Rise(r.range(0.0, 360.0)), round % 7 + k));
+    }
+    v
+}
+
+/// Средняя непохожесть и доля опытов, где тело не упало.
+pub fn score(g: &Genes, round: u64) -> (f64, f64) {
+    let d = day(round);
+    let s: Vec<f64> = d.iter().map(|(t, k)| strange(g, *t, *k)).collect();
+    let n = s.len() as f64;
+    // Одна катастрофа не должна прятаться за хорошим средним.
+    let worst = s.iter().map(|x| x * x).sum::<f64>();
+    (0.6 * s.iter().sum::<f64>() / n + 0.4 * (worst / n).sqrt(), s.iter().filter(|x| **x < 8.0).count() as f64 / n)
 }
 
 fn main() {
@@ -103,7 +124,7 @@ fn main() {
         (r.iter().map(|x| x.0).sum::<f64>() / 4.0, r.iter().map(|x| x.1).sum::<f64>() * 25.0)
     };
     let (a, b) = exam(&unit(&mean));
-    println!("до отбора: оценка {a:.2}, устоял в {b:.0}% толчков");
+    println!("до отбора: оценка {a:.2}, без провала {b:.0}% опытов");
     for gen_ in 0..gens {
         let zs: Vec<Vec<f64>> = (0..lambda).map(|_| (0..n).map(|_| rng.gauss()).collect()).collect();
         let xs: Vec<Vec<f64>> = zs.iter().map(|z| (0..n).map(|i| mean[i] + sigma * c[i].sqrt() * z[i]).collect()).collect();
@@ -141,7 +162,7 @@ fn main() {
         }
         sigma *= ((cs / ds) * (l / chi - 1.0)).exp();
         let g = unit(&mean);
-        println!("{gen_:3} лучший {:.2} ({:.0}% устояли), медиана {:.2}, шаг {sigma:.3}", res[ord[0]].0, res[ord[0]].1 * 100.0, res[ord[lambda / 2]].0);
+        println!("{gen_:3} лучший {:.2} ({:.0}% без провала), медиана {:.2}, шаг {sigma:.3}", res[ord[0]].0, res[ord[0]].1 * 100.0, res[ord[lambda / 2]].0);
         let _ = std::fs::write(&file, g.to_vec().iter().map(|x| format!("{x:.5}")).collect::<Vec<_>>().join(" "));
     }
     let g = unit(&mean);
@@ -149,7 +170,7 @@ fn main() {
         return;
     }
     let (a, b) = exam(&g);
-    println!("после отбора: оценка {a:.2}, устоял в {b:.0}% толчков");
+    println!("после отбора: оценка {a:.2}, без провала {b:.0}% опытов");
     for (n, v) in Genes::NAMES.iter().zip(g.to_vec()) {
         println!("{n} = {v:.4}");
     }

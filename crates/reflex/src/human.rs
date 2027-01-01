@@ -86,6 +86,14 @@ impl Human {
     }
 }
 
+impl Human {
+    /// Кончики пальцев ноги в осях пальцев: последние сантиметры опоры держат они.
+    pub fn toe_points(&self, side: usize) -> [V3; 2] {
+        let (f, s, h) = (self.foot, SIDE[side], self.build.height);
+        [v3(-s * 0.12 * f - s * 0.012 * h, 0.14 * f, -0.013 * h), v3(s * 0.13 * f - s * 0.012 * h, 0.05 * f, -0.013 * h)]
+    }
+}
+
 /// Тело, формы для касаний и размеры.
 pub fn human(b: Build) -> (Body, Vec<Geom>, Human) {
     let h = b.height;
@@ -106,34 +114,37 @@ pub fn human(b: Build) -> (Body, Vec<Geom>, Human) {
 
     let mut links: Vec<Link> = vec![];
     // Радиусы инерции — доли длины звена: вокруг x (вперёд-назад), y (вбок), z (вдоль).
-    let mut add = |name, parent, joint, anchor: V3, com: V3, share: f64, len: f64, gyr: V3, range, power: V3, drag: f64| {
+    let mut add = |name, parent, joint, anchor: V3, com: V3, share: f64, len: f64, gyr: V3, range, (power, back): (V3, V3), (tone, drag): (f64, f64)| {
         let m = b.mass * share;
         let inertia = v3((gyr.x * len).powi(2), (gyr.y * len).powi(2), (gyr.z * len).powi(2)) * m;
         // Силы мышц растут с массой и ростом.
         let k = b.power * b.mass * h / (76.0 * 1.76);
-        links.push(Link { name, parent, joint, anchor, com, mass: m, inertia, range, power: power * k, drag: drag * k, dof: 0, n: 0 });
+        links.push(Link { name, parent, joint, anchor, com, mass: m, inertia, range, power: power * k, back: back * k, tone: tone * k, drag: drag * k, dof: 0, n: 0 });
     };
+    // Моменты: в плюс и в минус по осям ребёнка. Ось x: бедро и голеностоп в плюс сгибаются, спина и шея
+    // в плюс разгибаются. Колено — петля вокруг −x: плюс сгибает, минус разгибает.
+    let both = |p: V3| (p, p);
     let cone = |cx: f64, cy: f64, x: f64, y: f64, t0: f64, t1: f64| Range::Cone {
         center: Q::about(X, cx * DEG).mul(Q::about(Y, cy * DEG)),
         swing: [x * DEG, y * DEG],
         twist: [t0 * DEG, t1 * DEG],
     };
-    add("pelvis", None, Joint::Free, ZERO, v3(0.0, -0.005 * h, 0.1 * (spine_z - hip_z)), 0.1117, 0.1457 / 1.741 * h, v3(0.551, 0.615, 0.587), Range::None, ZERO, 0.0);
+    add("pelvis", None, Joint::Free, ZERO, v3(0.0, -0.005 * h, 0.1 * (spine_z - hip_z)), 0.1117, 0.1457 / 1.741 * h, v3(0.551, 0.615, 0.587), Range::None, both(ZERO), (0.0, 0.0));
     add(
         "spine", Some(PELVIS), Joint::Ball, v3(0.0, -0.04 * hh, spine_z - hip_z), v3(0.0, 0.02 * hh, 0.42 * (chest_z - spine_z)), 0.1633, 0.2155 / 1.741 * h,
-        v3(0.383, 0.482, 0.468), cone(-13.0, 0.0, 34.0, 24.0, -22.0, 22.0), v3(240.0, 190.0, 110.0), 3.0,
+        v3(0.383, 0.482, 0.468), cone(-13.0, 0.0, 34.0, 24.0, -22.0, 22.0), both(v3(240.0, 190.0, 110.0)), (250.0, 3.0),
     );
     add(
         "chest", Some(SPINE), Joint::Ball, v3(0.0, -0.02 * hh, chest_z - spine_z), v3(0.0, 0.03 * hh, 0.48 * (neck_z - chest_z)), 0.1596, 0.1707 / 1.741 * h,
-        v3(0.454, 0.716, 0.659), cone(-9.0, 0.0, 28.0, 20.0, -32.0, 32.0), v3(200.0, 170.0, 100.0), 3.0,
+        v3(0.454, 0.716, 0.659), cone(-9.0, 0.0, 28.0, 20.0, -32.0, 32.0), both(v3(200.0, 170.0, 100.0)), (250.0, 3.0),
     );
     add(
         "neck", Some(CHEST), Joint::Ball, v3(0.0, -0.06 * hh, neck_z - chest_z), v3(0.0, 0.02 * hh, 0.5 * (head_z - neck_z)), 0.0144, 0.10 / 1.741 * h,
-        v3(0.5, 0.5, 0.45), cone(-3.0, 0.0, 38.0, 30.0, -45.0, 45.0), v3(50.0, 45.0, 25.0), 0.6,
+        v3(0.5, 0.5, 0.45), cone(-3.0, 0.0, 38.0, 30.0, -45.0, 45.0), (v3(45.0, 35.0, 20.0), v3(28.0, 35.0, 20.0)), (30.0, 0.6),
     );
     add(
         "head", Some(NECK), Joint::Ball, v3(0.0, 0.07 * hh, head_z - neck_z), v3(0.0, 0.03 * hh, 0.18 * hh), 0.055, 0.2033 / 1.741 * h,
-        v3(0.376, 0.362, 0.312), cone(0.0, 0.0, 26.0, 18.0, -32.0, 32.0), v3(35.0, 30.0, 18.0), 0.4,
+        v3(0.376, 0.362, 0.312), cone(0.0, 0.0, 26.0, 18.0, -32.0, 32.0), (v3(35.0, 28.0, 16.0), v3(22.0, 28.0, 16.0)), (22.0, 0.4),
     );
     for s in 0..2 {
         let (k, r) = (SIDE[s], s == 0);
@@ -141,15 +152,15 @@ pub fn human(b: Build) -> (Body, Vec<Geom>, Human) {
         let n = |a, b| if r { a } else { b };
         add(
             n("shoulder.r", "shoulder.l"), Some(CHEST), Joint::Ball, chest, v3(0.0, 0.0, -0.577 * upper), 0.0271, upper, v3(0.285, 0.269, 0.158),
-            cone(58.0, -k * 42.0, 104.0, 96.0, -85.0, 85.0), v3(95.0, 90.0, 55.0), 0.5,
+            cone(58.0, -k * 42.0, 104.0, 96.0, -85.0, 85.0), both(v3(95.0, 90.0, 55.0)), (40.0, 0.5),
         );
         add(
             n("elbow.r", "elbow.l"), Some(SHOULDER[s]), Joint::Hinge(X), v3(0.0, 0.0, -upper), v3(0.0, 0.0, -0.457 * fore), 0.0162, fore,
-            v3(0.276, 0.265, 0.121), Range::Turn([2.0 * DEG, 145.0 * DEG]), v3(75.0, 60.0, 0.0), 0.25,
+            v3(0.276, 0.265, 0.121), Range::Turn([2.0 * DEG, 145.0 * DEG]), (X * 75.0, X * 60.0), (28.0, 0.25),
         );
         add(
             n("wrist.r", "wrist.l"), Some(ELBOW[s]), Joint::Ball, v3(0.0, 0.0, -fore), v3(0.0, 0.0, -0.36 * hand), 0.0061, 0.0862 / 1.741 * h * 1.3,
-            v3(0.5, 0.45, 0.35), cone(0.0, 0.0, 28.0, 68.0, -80.0, 80.0), v3(14.0, 14.0, 10.0), 0.08,
+            v3(0.5, 0.45, 0.35), cone(0.0, 0.0, 28.0, 68.0, -80.0, 80.0), both(v3(14.0, 14.0, 10.0)), (12.0, 0.08),
         );
     }
     for s in 0..2 {
@@ -157,19 +168,19 @@ pub fn human(b: Build) -> (Body, Vec<Geom>, Human) {
         let n = |a, b| if r { a } else { b };
         add(
             n("hip.r", "hip.l"), Some(PELVIS), Joint::Ball, v3(k * hw, 0.0, 0.0), v3(0.0, 0.0, -0.41 * thigh), 0.1416, thigh, v3(0.329, 0.329, 0.149),
-            cone(50.0, -k * 12.0, 74.0, 40.0, -42.0, 42.0), v3(240.0, 170.0, 80.0), 1.5,
+            cone(50.0, -k * 12.0, 74.0, 40.0, -42.0, 42.0), (v3(160.0, 150.0, 80.0), v3(240.0, 150.0, 80.0)), (120.0, 1.5),
         );
         add(
             n("knee.r", "knee.l"), Some(HIP[s]), Joint::Hinge(-X), v3(0.0, 0.0, -thigh), v3(0.0, 0.0, -0.446 * thigh), 0.0433, thigh,
-            v3(0.255, 0.249, 0.103), Range::Turn([1.0 * DEG, 150.0 * DEG]), v3(150.0, 270.0, 0.0), 0.8,
+            v3(0.255, 0.249, 0.103), Range::Turn([1.0 * DEG, 150.0 * DEG]), (X * 100.0, X * 200.0), (80.0, 0.8),
         );
         add(
             n("ankle.r", "ankle.l"), Some(KNEE[s]), Joint::Ball, v3(0.0, 0.0, -thigh), v3(0.0, 0.14 * foot, -0.55 * sole), 0.0117, foot,
-            v3(0.257, 0.124, 0.245), cone(-10.0, 0.0, 36.0, 20.0, -9.0, 9.0), v3(180.0, 55.0, 35.0), 0.6,
+            v3(0.257, 0.124, 0.245), cone(-10.0, 0.0, 36.0, 20.0, -9.0, 9.0), (v3(50.0, 40.0, 30.0), v3(180.0, 40.0, 30.0)), (190.0, 0.6),
         );
         add(
             n("toe.r", "toe.l"), Some(ANKLE[s]), Joint::Hinge(X), v3(k * 0.012 * h, 0.48 * foot, 0.013 * h - sole), v3(0.0, 0.09 * foot, 0.0), 0.0020,
-            0.25 * foot, v3(0.35, 0.35, 0.35), Range::Turn([-25.0 * DEG, 60.0 * DEG]), v3(25.0, 25.0, 0.0), 0.08,
+            0.25 * foot, v3(0.35, 0.35, 0.35), Range::Turn([-25.0 * DEG, 60.0 * DEG]), both(X * 25.0), (20.0, 0.08),
         );
     }
 
