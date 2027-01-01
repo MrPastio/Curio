@@ -64,6 +64,7 @@ CL.fog(leaf, cam, m.vapour(t))                                               # �
 - `climate` — погода сцены: `Climate(воздух, wind=…, clothes=…, since=минут)` или список `[(секунда, Air(…))]`; `pace` — во сколько раз быстрее жизни. `at(t)` → температура, кровь, пот, мурашки по частям тела, дрожь, пар. Теплообмен сверен с JOS-3.
 - `skinlight` — цвет кожи по спектру меланина и крови: `palette(тон)` — материал для тона 1…10 шкалы Monk, `Derm(freckles=…, moles=…, veins=…, tan=…)` — особенности. Свет, рассеянный под кожей, даёт красную кромку тени на тонком.
 - `skinmap` — место каждой точки кожи на теле в покое: родинки, вены, капли и мурашки едут вместе с кожей, на сгибе она собирается в складки, снаружи — натягивается и белеет.
+- `reflex` — тело на рефлексах: `Stage()` со средой (`floor`, `block`, `rail`, `stairs`), людьми (`person(rig, at, heading)`) и событиями (`push`, `throw`, `hit`, `walk`, `drive`), `take = stage.run(секунды)` снимает дубль, `take.skel(кто, t)` — скелет на любой момент. Поз нет: тело само держит равновесие, шагает, падает и встаёт. Устройство — в [REFLEX.md](REFLEX.md).
 - `hand` — кисть по фалангам; хваты `relaxed`, `fist`, `point`, `fan`, `cup`, `pinch`, `curl(c)`, `mix_grip`; `grasp(sdf)` сгибает каждый сустав до касания предмета.
 - `head` — `HeadStyle`: череп, нос, уши, волосы прядями (`short`, `bob`, `bun`, `none`), черты лица по 3D-точкам, моргание, улыбка, возраст.
 - `cloth` — `Top` (свитер, куртка, пуховик, кожух, жилет; воротники, молния, манжеты), `Pants`, `Skirt`, `Apron`, `Belt`, `Kerchief`, `Hat`, `Shoes`. Складки — из углов суставов, слои — `layer`.
@@ -72,7 +73,7 @@ CL.fog(leaf, cam, m.vapour(t))                                               # �
 - `gait` — походка по усреднённым шагам живых людей: `walk(rig, t, start, heading, Gait())`, проход по пути `go(rig, точки, t0, g)`, разворот `turn(…)`; пресеты `BRISK`, `JOG`, `RUN`, `TIRED`, `OLD`, характер — `styled(имя)`: `sad`, `heavy`, `proud`, `shy`, `cool`, `happy`, `aching`, `hurried` и другие (`stride.STYLES`).
 - `check` — `Checker`: IK, пропорции, пальцы в предмете, стопа под полом, скольжение, рывки, потеря равновесия. Ошибки останавливают сборку до рендера.
 - `volume`, `visible`, `raster`, `look`, `scene` — рисунок объёма: сечения → треугольники, видимость и терминатор по растру глубины, заливка, своя и контактная тень, контур тушью с нажимом, контровой свет.
-- Демо: `python -m curio.figure.demo` (`--check` — только проверки поз, `--still t кадр.png` — один кадр); походка — `python -m curio.figure.walkreel`; тело, перенос веса и прыжок — `python -m curio.figure.bodyreel`; живое тело, погода и физика — `python -m curio.figure.livereel`.
+- Демо: `python -m curio.figure.demo` (`--check` — только проверки поз, `--still t кадр.png` — один кадр); походка — `python -m curio.figure.walkreel`; тело, перенос веса и прыжок — `python -m curio.figure.bodyreel`; живое тело, погода и физика — `python -m curio.figure.livereel`; тело на рефлексах — `python -m curio.figure.reflexreel`.
 
 Откуда взяты данные о людях — в [SOURCES.md](SOURCES.md).
 

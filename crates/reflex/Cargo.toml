@@ -1,0 +1,10 @@
+[package]
+name = "reflex"
+description = "Physically simulated body with reflexes: muscles, balance, stepping, bracing, grabbing. No scripted animation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

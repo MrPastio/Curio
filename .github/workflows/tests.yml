@@ -24,7 +24,7 @@ jobs:
         run: pip install numpy cairocffi Pillow shapely opencv-python-headless
       - name: Ядро
         working-directory: curio
-        run: cargo test --release -p curio
+        run: cargo test --release -p curio -p reflex
       - name: Модуль для Python
         working-directory: curio
         run: ./build.sh

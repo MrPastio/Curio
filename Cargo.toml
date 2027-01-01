@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/curio", "crates/curio-py", "crates/curio-cli"]
+members = ["crates/curio", "crates/curio-py", "crates/curio-cli", "crates/reflex", "crates/reflex-web"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 curio = { path = "crates/curio" }
+reflex = { path = "crates/reflex" }
 anyhow = "1"
 cairo-rs = "0.22"
 clap = { version = "4.5", features = ["derive"] }
@@ -26,6 +27,13 @@ debug = false
 # без LTO: сборка не должна съедать память машины, на которой рисуют
 lto = false
 codegen-units = 16
+
+# В браузер грузится каждый байт: модуль маленький, LTO ему по силам на любой машине.
+[profile.web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 [profile.dev]
 opt-level = 1

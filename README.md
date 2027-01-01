@@ -59,6 +59,8 @@ render(frame, "render/проба.mp4", dur=4)
 
 ```
 crates/curio      ядро на Rust: рисунок, скелет, ткань, свет, звук, проверка ролика
+crates/reflex     живое тело: физика, мышцы и рефлексы вместо ключевых поз (docs/REFLEX.md)
+crates/reflex-web то же в браузере, через WebAssembly
 crates/curio-py   модуль curio._native для Python (PyO3)
 crates/curio-cli  команда curio
 *.py, figure/     API для сцен
@@ -69,7 +71,7 @@ tests/            проверки Python API
 ## Проверки
 
 ```sh
-cargo test --release -p curio                          # ядро
+cargo test --release -p curio -p reflex                # ядро и рефлексы
 python -m unittest discover -s curio/tests -t .        # API, из папки, где лежит curio
 ```
 

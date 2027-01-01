@@ -24,6 +24,7 @@ mod leaf_py;
 mod paint_py;
 mod post_py;
 mod qc_py;
+mod reflex_py;
 mod rig_py;
 use conv::{F32Arr, out_like, read_f64, read_i64};
 
@@ -216,6 +217,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fabric_py::register(m)?;
     flesh_py::register(m)?;
     dynamics_py::register(m)?;
+    reflex_py::register(m)?;
     hand_py::register(m)?;
     ink_py::register(m)?;
     leaf_py::register(m)?;
