@@ -26,17 +26,19 @@ MARGIN = 48  # px: насколько поверхность считается 
 
 @dataclass
 class Sheet:
-    """Кусок кожи: вершины, нормали, вогнутость (1/см) и треугольники."""
+    """Кусок кожи: вершины, нормали, вогнутость (1/см) и треугольники. form — нормали для контура,
+    если свет ложится глаже самой формы (ткань)."""
 
     v: np.ndarray
     n: np.ndarray
     hollow: np.ndarray
     tri: np.ndarray
+    form: np.ndarray = None
 
     def keep(self, mask):
         """Только треугольники, где хоть одна вершина отмечена."""
         t = self.tri[mask[self.tri].any(axis=1)]
-        return Sheet(self.v, self.n, self.hollow, t)
+        return Sheet(self.v, self.n, self.hollow, t, self.form)
 
     def cut(self, f):
         """Часть, где f(вершины) > 0. Треугольники на границе разрезаются: край — ровная линия,
@@ -61,9 +63,12 @@ class Sheet:
         i = np.arange(len(mix))
         ab, ac = n + i, n + len(mix) + i
         new = [full, np.stack([a, ab, ac], 1)[one], np.stack([ab, b, c], 1)[~one], np.stack([ab, c, ac], 1)[~one]]
-        N = blend(self.n)
-        N = N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
-        return Sheet(blend(self.v), N, blend(self.hollow), np.vstack(new)), np.stack([ab, ac], 1)
+        def turn(n):
+            N = blend(n)
+            return N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
+
+        form = None if self.form is None else turn(self.form)
+        return Sheet(blend(self.v), turn(self.n), blend(self.hollow), np.vstack(new), form), np.stack([ab, ac], 1)
 
     @property
     def empty(self):
@@ -135,6 +140,36 @@ class Front:
         # Дальний из соседних пикселей: у самого контура ближний слой — уже соседняя форма.
         self.far = cv2.dilate(d, np.ones((3, 3), np.uint8))
 
+        self._projs, self._skins = projs, {}
+
+    def seam(self, group, k):
+        """Нормали тела одним куском и близость стыка зон. Торс и рука — отдельные сетки, и в крайней
+        позе их формы у подмышки чуть расходятся: возле стыка обе берут одну, общую и сглаженную.
+        → (нормали (ny, nx, 3), доля стыка (ny, nx)) в сетке кадра или None."""
+        if group not in self._skins:
+            ps = [p for p in self._projs if p.surf.group == group and p.surf.mesh is not None and p.surf.mat is not None and p.surf.mat.name == "skin"]
+            got = None
+            if len(ps) > 1:
+                ms = []
+                for i, p in enumerate(ps):
+                    ms += [(m.uv, m.d, np.column_stack([m.n, np.full(len(m.d), float(i))]), m.tri) for m in p.meshes]
+                z, a = _native.rasterize_attrs(ms, (self.x0, self.y0, 1.0, self.nx, self.ny), 4)
+                ok = np.isfinite(z)
+                n, who = a[..., :3].astype(np.float32), np.where(ok, np.rint(a[..., 3]), -1)
+                z = np.where(ok, z, 1e6)
+                edge = np.zeros(z.shape, bool)
+                for ax in (0, 1):
+                    q = (np.diff(who, axis=ax) != 0) & (np.abs(np.diff(z, axis=ax)) < 0.8) & (np.minimum(*(np.take(who, np.arange(s, who.shape[ax] - 1 + s), ax) for s in (0, 1))) >= 0)
+                    edge |= np.pad(q, [(0, 1), (0, 0)] if ax == 0 else [(0, 0), (0, 1)])
+                if edge.any():
+                    w = ok.astype(np.float32)
+                    s = max(0.7 * k, 1.0)
+                    soft = _native.gaussian_blur(n * w[..., None], s) / np.maximum(_native.gaussian_blur(w, s), 1e-3)[..., None]
+                    d = cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, 3)
+                    got = soft, np.exp(-((d / (1.1 * k)) ** 2)).astype(np.float32)
+            self._skins[group] = got
+        return self._skins[group]
+
     def at(self, uv, field=None):
         f = self.d if field is None else field
         i = np.rint(uv[..., 0] - self.x0).astype(int)
@@ -187,11 +222,26 @@ def tone(leaf, p, cam, light, front, clip_region):
         nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
     d = fill_nearest(np.where(ok, depth, 0.0), ok)
     nrm = fill_nearest(nrm, ok)
+    if s.mesh is not None and m.name == "skin":
+        both = front.seam(s.group, k_mid)
+        if both is not None:
+            i, j = int(round(x0 + 0.5 - front.x0)), int(round(y0 + 0.5 - front.y0))
+            a, b = slice(max(j, 0), min(j + ny, front.ny)), slice(max(i, 0), min(i + nx, front.nx))
+            c, e = slice(a.start - j, a.stop - j), slice(b.start - i, b.stop - i)
+            if a.stop > a.start and b.stop > b.start:
+                w = both[1][a, b][..., None]
+                q = nrm[c, e] * (1 - w) + both[0][a, b] * w
+                nrm = nrm.copy()
+                nrm[c, e] = q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-6)
     L = light.k()
     lam = nrm @ L
     k = np.full(d.shape, float(cam.ortho)) if cam.ortho else cam.f / np.maximum(d, 1.0)
     gx, gy = np.meshgrid(x0 + 0.5 + np.arange(nx), y0 + 0.5 + np.arange(ny))
-    cast = front.shadow(np.stack([gx, gy], -1), d, k, cam, L)
+    uv = np.stack([gx, gy], -1)
+    # За краем этого куска — соседний кусок того же тела: тень считается по нему, и на стыке нет ступенек.
+    near = front.at(uv)
+    under = np.where(~ok & (np.abs(near - d) < 6.0), near, d)
+    cast = front.shadow(uv, under, k, cam, L, steps=int(np.clip(2.2 * k_mid, 12, 30)))
     cast = _native.gaussian_blur(cast.astype(np.float32), max(0.8, 0.8 * k_mid))
     hollow = np.zeros(d.shape, np.float32)
     if p.hollow is not None:
@@ -200,14 +250,21 @@ def tone(leaf, p, cam, light, front, clip_region):
                            for q, h in zip(p.meshes, p.hollow)], grid, want_normal=True)
         hollow = fill_nearest(h3[..., 0] / np.maximum(h3[..., 1], 0.3), ok)
     q = m.soft
-    lit = smoothstep(m.wrap - q, m.wrap + q, lam - 0.35 * np.maximum(hollow, 0)) * (1 - 0.92 * cast)
+    live = living(p, grid, ok, k, nrm, hollow, lam, cast, k_mid, cam, L) if m.derm is not None else None
+    if live is None:
+        lit = smoothstep(m.wrap - q, m.wrap + q, lam - 0.35 * np.maximum(hollow, 0)) * (1 - 0.92 * cast)
+        by_channel = lit[..., None]
+    else:
+        lam = live["lam"]
+        by_channel = smoothstep(m.wrap - q, m.wrap + q, live["reach"] - 0.35 * np.maximum(hollow, 0)[..., None]) * (1 - 0.92 * live["cast"])
+        lit = by_channel[..., 1]
     high = smoothstep(0.42, 1.0, lam + 0.15 * np.maximum(-hollow - 0.1, 0)) * lit
     # В тени форму держит рассеянный свет: грань к зрителю светлее, уходящая — темнее.
     turn = np.clip(-(nrm @ cam.forward), 0, 1)
     core = (1 - lit) * np.clip(1.15 - 1.05 * turn + 0.25 * smoothstep(0.2, -0.7, lam), 0, 1)
     low = (1 - lit) * smoothstep(0.1, -0.8, nrm @ v3(0, 0, 1))
     mid, shade, deep = _rgb(m.mid), _rgb(m.shade), _rgb(m.deep)
-    c = shade + (mid - shade) * lit[..., None]
+    c = shade + (mid - shade) * by_channel
     c += (_rgb(m.lit) - c) * (0.85 * high)[..., None]
     c += (deep - c) * (m.deep_a * 0.95 * core)[..., None]
     c += (_rgb(m.bounce or m.mid) - c) * (0.42 * low)[..., None]
@@ -217,18 +274,100 @@ def tone(leaf, p, cam, light, front, clip_region):
         fill = smoothstep(-0.25, 1.0, nrm @ unit(v3(rim[0], rim[1], 0.35))) * (1 - lit) * (1 - 0.6 * cast)
         c += (mid - c) * (0.58 * fill)[..., None]
     # Кромка тени теплее самой тени: свет проходит сквозь кожу.
-    edge = np.exp(-(((lam - m.wrap + q * 0.4) / (0.8 * q)) ** 2)) * (1 - cast) * 0.22
+    edge = np.exp(-(((lam - m.wrap + q * 0.4) / (0.8 * q)) ** 2)) * (1 - cast) * (0.22 if live is None else 0.12)
     c += (_rgb(m.glow or m.shade) - c) * edge[..., None]
+    if live is not None:
+        c = live["tint"](c)
     if m.sheen:
         # Блик: свет, отражённый к зрителю, — на лбу, плечах, прядях.
         half = unit(L - cam.forward)
-        spark = smoothstep(0.86, 0.99, nrm @ half) * lit
-        c += (_rgb(m.sheen) - c) * (m.gloss * 1.6 * spark)[..., None]
+        if live is None:
+            spark = m.gloss * 1.6 * smoothstep(0.86, 0.99, nrm @ half) * lit
+        else:
+            spark = live["shine"](nrm @ half, lit, m.gloss)
+        c += (_rgb(m.sheen) - c) * spark[..., None]
     fold = np.clip((hollow - 0.10) * 0.9, 0, 0.34)
+    if live is not None:
+        fold = np.maximum(fold, 0.42 * live["crease"])
+        c = live["through"](c, light)
     c += (deep - c) * fold[..., None]
     patch = Leaf(nx, ny, base=np.dstack([np.clip(c[..., ::-1] + 0.5, 0, 255), np.full(d.shape, 255.0)]).astype(np.uint8))
     with clip(leaf, clip_region):
         leaf.stamp(patch, x0, y0)
+
+
+def living(p, grid, ok, k, nrm, hollow, lam, cast, k_mid, cam, L):
+    """Живая кожа поверхности p: кровь, загар, пот, рельеф и свет, прошедший под поверхностью.
+    → поля для tone или None, если неизвестно, чья это кожа."""
+    from . import skinlight as SL
+    from . import skinmap as SM
+
+    s = p.surf
+    sk, derm = s.tags.get("sk"), s.mat.derm
+    if sk is None:
+        return None
+    x0, y0, step, nx, ny = grid
+    zone = s.tags.get("zone") or ("head" if "style" in s.tags else None)
+    flat = ok.ravel()
+    if s.mesh is not None and zone is not None:
+        sets = [(m, SM.attributes(sk, zone, derm, s.mesh.v[u], h, m.tri)) for m, u, h in zip(p.meshes, p.used, p.hollow)]
+        _, A = _native.rasterize_attrs([(m.uv, m.d, a, m.tri) for m, a in sets], tuple(grid), SM.WIDTH)
+        q = SM.paint(sk, zone, derm, A.reshape(-1, SM.WIDTH)[flat], float(np.median(k[ok])))
+        radius = 1 / np.clip(-np.minimum(hollow, 0) * (3.0 if zone == "head" else 1.0), 0.03, 2.5)
+        A = A.reshape(-1, SM.WIDTH)[flat]
+        sweat, oil = A[:, SM.SWEAT], A[:, SM.OIL]
+    else:  # кисть: одна часть — один тон
+        part = "fingers" if s.tags.get("finger") else "hand"
+        n = int(flat.sum())
+        w = SM.state(sk, zone or "", derm, {part: np.ones(1)})[0]
+        one = np.ones(n)
+        q = {"mel": np.exp(w[4]) * one, "blood": np.exp(w[0]) * one, "oxy": w[1] * one, "height": 0 * one, "drops": 0 * one, "crease": 0 * one}
+        sweat, oil = w[2] * one, w[5] * one
+        radius = np.full(ok.shape, 0.8 if part == "fingers" else 2.4)
+
+    def spread(f, fill=0.0):
+        out = np.full(ok.shape, fill, np.float32)
+        out[ok] = f
+        return fill_nearest(out, ok)  # на полпикселя шире сетки: на стыке зон нет полоски чужого тона
+
+    # Рельеф пор, вен и капель поворачивает нормаль: одна сторона бугорка ловит свет, другая в тени.
+    h = spread(q["height"])
+    if h.max() > 1e-4:
+        gy, gx = np.gradient(h)
+        lam = lam - np.clip((gx * float(L @ cam.right) + gy * float(L @ cam.down)) * k, -0.5, 0.5)
+    reach = lam[..., None] + 1.15 * SL.scatter(lam, radius)
+    # Край падающей тени: красный свет уходит под кожей дальше синего.
+    soft = np.stack([_native.gaussian_blur(cast.astype(np.float32), max(e * k_mid, 0.3)) for e in (0.42, 0.14, 0.05)], -1)
+    ratio = np.ones((*ok.shape, 3), np.float32)
+    ratio[ok] = SL.shift(derm, derm.melanin * q["mel"], derm.blood * q["blood"], q["oxy"])
+    ratio = fill_nearest(ratio, ok)
+    drops, wet, oil = spread(q["drops"]), spread(sweat), spread(oil, 0.6)
+
+    def tint(c):
+        # Работает степень, а не точная кривая sRGB: разница меньше единицы из 255, а кадр вдвое быстрее.
+        return np.clip(c * ratio ** (1 / 2.25), 0, 255)
+
+    def shine(cos, lit, gloss):
+        # Сухая кожа матовая, жирная и мокрая собирает блик в узкое яркое пятно; капля блестит сама.
+        g = gloss * (0.55 + 0.75 * derm.oil * oil)
+        broad = smoothstep(0.80 - 0.10 * wet, 0.99, cos)
+        film = wet * (0.55 * smoothstep(0.90, 0.985, cos) + 0.10 * smoothstep(0.55, 0.95, cos))
+        bead = 0.85 * smoothstep(0.55, 0.95, drops) * smoothstep(0.30, 0.85, cos)
+        return np.clip((g * 1.5 * broad + film + bead) * (0.25 + 0.75 * lit), 0, 0.9)
+
+    def through(c, light):
+        # Свет сзади проходит тонкое насквозь: край уха, пальцы, крыло носа горят красным.
+        for D, power in ((L, 1.0), (light.r(), 0.8)):
+            if D is None or float(D @ cam.forward) < 0.15:
+                continue
+            path = 2 * np.minimum(radius, 6.0) * np.clip(-(nrm @ cam.forward), 0.05, 1)
+            pass_ = np.stack([np.exp(-path / e) for e in (0.55, 0.16, 0.10)], -1)
+            back = np.clip(-(nrm @ D) + 0.35, 0, 1) * float(D @ cam.forward) * power
+            glow = SL.to_srgb(SL.albedo(derm.melanin, derm.blood * 6, 0.95) * 2.6) * 255.0
+            c = c + (np.minimum(glow, 255) - c) * np.clip(pass_ * back[..., None], 0, 0.75)
+        return c
+
+    return {"lam": lam, "reach": reach, "cast": soft, "tint": tint, "shine": shine, "crease": spread(q["crease"]), "through": through}
 
 
 # ------------------------------------------------------------------ линии
@@ -273,7 +412,7 @@ def outline(leaf, p, cam, light, front, w):
     from .look import _open_runs, brush_line
 
     sheet, m = p.surf.mesh, p.surf.mat
-    lines = _native.mesh_contours(sheet.v, sheet.n, sheet.tri, None if cam.ortho else tuple(cam.pos), tuple(cam.forward))
+    lines = _native.mesh_contours(sheet.v, sheet.n if sheet.form is None else sheet.form, sheet.tri, None if cam.ortho else tuple(cam.pos), tuple(cam.forward))
     if not lines:
         return
     L = light.k()
@@ -290,6 +429,8 @@ def outline(leaf, p, cam, light, front, w):
         uv, d, k = cam.project(P3)
         out = np.stack([q[:, 3:] @ cam.right, q[:, 3:] @ cam.down], 1)
         closed = len(q) > 8 and np.allclose(P3[0], P3[-1])
+        if "style" in p.surf.tags and np.linalg.norm(np.diff(P3, axis=0), axis=1).sum() < 7.0:
+            continue  # краешек дальнего уха из-за щеки: целиком обведённый, он читается кляксой
         R = _resample(np.column_stack([uv, d + p.surf.bias, out, k]), step)
         if R is None or len(R) < 6:
             continue

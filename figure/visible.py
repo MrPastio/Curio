@@ -73,6 +73,7 @@ class Proj:
     hole: object = None
     depth: float = 0.0
     hollow: list = None  # вогнутость в вершинах сеток (кожа)
+    used: list = None  # какие вершины кожи попали в сетки
 
 
 GRID = 0.01  # px: итоговые области снапаются на сетку — GEOS не спотыкается о почти вырожденные кольца
@@ -133,7 +134,7 @@ def _project_sheet(s, cam):
     got = None if s.mesh.empty else skin.project(s.mesh, cam, s.bias)
     if got is not None:
         mesh, used = got
-        pr.meshes, pr.hollow = [mesh], [s.mesh.hollow[used]]
+        pr.meshes, pr.hollow, pr.used = [mesh], [s.mesh.hollow[used]], [used]
         pr.full = skin.region(mesh, cam)
         pr.depth = float(np.mean(mesh.d[mesh.tri]))
     return pr

@@ -18,6 +18,7 @@ from shapely.ops import unary_union
 from .. import _native
 from ..brush import _paint, grad
 from .geom import unit, v3
+from .skinlight import Derm
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class Mat:
     name: str = ""
     soft: float = 0.0  # > 0 — тон по форме (skin.tone): полуширина терминатора; 0 — плоские пятна тени
     glow: str = None  # цвет кромки тени: свет сквозь кожу
+    derm: object = None  # skinlight.Derm: из чего сделана кожа — тогда цвет живёт (кровь, загар, холод)
 
 
 @dataclass
@@ -61,9 +63,9 @@ class Light:
 
 
 # Готовые материалы. Тёплый интерьер у огня и лунная ночь.
-SKIN_WARM = Mat("ffd9b4", "eeab80", "c07460", "74333a", "3b1721", bounce="cf8468", sheen="fff0d6", wrap=0.12, name="skin", soft=0.13, glow="c85a40")
-SKIN_NIGHT = Mat("efe0dc", "c9a7b4", "8a6c8e", "45365c", "1d1830", bounce="8ea4cf", sheen="fff4ea", wrap=0.12, name="skin", soft=0.13, glow="a0587a")
-SKIN_OLD = Mat("f6caa6", "dd9a74", "a55c4a", "5d2a33", "36161f", bounce="bd7a62", sheen="ffe9cf", wrap=0.12, name="skin", soft=0.13, glow="b8503c")
+SKIN_WARM = Mat("ffd9b4", "eeab80", "c07460", "74333a", "3b1721", bounce="cf8468", sheen="fff0d6", wrap=0.12, name="skin", soft=0.13, glow="c85a40", derm=Derm())
+SKIN_NIGHT = Mat("efe0dc", "c9a7b4", "8a6c8e", "45365c", "1d1830", bounce="8ea4cf", sheen="fff4ea", wrap=0.12, name="skin", soft=0.13, glow="a0587a", derm=Derm(melanin=0.022))
+SKIN_OLD = Mat("f6caa6", "dd9a74", "a55c4a", "5d2a33", "36161f", bounce="bd7a62", sheen="ffe9cf", wrap=0.12, name="skin", soft=0.13, glow="b8503c", derm=Derm(melanin=0.034, tan=0.45, freckles=0.35, moles=16, veins=0.8, oil=0.3))
 
 
 def rings(geom):

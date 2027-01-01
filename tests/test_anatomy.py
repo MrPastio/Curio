@@ -128,9 +128,11 @@ class Clothes(unittest.TestCase):
             flesh = anatomy.body_of(sk)
             for s in pieces:
                 v = s.mesh.v[np.unique(s.mesh.tri)]
-                # Кусок сидит на своей зоне: не проваливается в неё и не висит в воздухе.
-                off = [np.quantile(flesh.field(z, v), (0.02, 0.98)) for z in anatomy.ZONES]
-                self.assertTrue(any(a > -0.6 and b < 1.6 for a, b in off), (kind, s.name))
+                # Кусок сидит на своей зоне: не проваливается в неё и лежит на ней, а не висит в воздухе.
+                # Над впадинами торса ткань натянута и отходит от кожи — но не дальше ладони.
+                top = 5.0 if s.name.endswith(".body") else 1.6
+                off = [np.quantile(flesh.field(z, v), (0.02, 0.5, 0.98)) for z in anatomy.ZONES]
+                self.assertTrue(any(a > -0.6 and m < 0.8 and b < top for a, m, b in off), (kind, s.name))
 
 
 if __name__ == "__main__":

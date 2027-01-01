@@ -248,6 +248,7 @@ class Figure:
         from .hand import Hand
 
         self.rig = Rig(self.build)
+        self.rig.wear = self.garments
         hl = self.hand_len or self.build.hand * self.build.height
         self.hands = {n: Hand(hl, n) for n in SIDES}
 
@@ -361,5 +362,7 @@ class Figure:
 
         # Кисти уже решены: перчатки (cloth.Gloves) шьются по тем же фалангам.
         self.last_geos = geos
+        for s in out:  # кожа знает, чья она: кровь, пот и родинки берутся по телу
+            s.tags.setdefault("sk", sk)
         out += dress(self, sk, t=t, history=history, env=env)
         return out

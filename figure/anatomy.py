@@ -306,6 +306,7 @@ CELL = {"trunk": 1.2, "arm": 0.95, "leg": 1.1, "foot": 0.6}
 OVERLAP = 0.7
 BELLY = 0.6  # какую долю пути от начала до прикрепления занимает само брюшко, остальное — сухожилие
 ROUND = 0.7
+GRIP = ("сгибатели кисти", "разгибатели кисти", "плечелучевая")  # сжатый кулак твердит предплечье
 # Стыки зон: (зона, зона, сустав, сдвиг от него в см эталона, радиус полного слияния, где кончается, k)
 SEAMS = (
     ("trunk", "arm", "shoulder", (-1.0, 0, 0), 11.0, 17.0, 2.6),
@@ -421,6 +422,7 @@ class _Tube:
     k: float
     flesh: bool
     rest: float  # длина в покое
+    cross: tuple = ()  # суставы, через которые проходит мышца (life.crossed)
 
 
 class Anatomy:
@@ -531,22 +533,41 @@ class Anatomy:
         return P, U
 
     def _lengths(self, sk):
+        from .life import crossed
+
         F = Frames(sk)
         for z, ts in self.tubes.items():
             out = []
             for t in ts:
                 P, _ = self._nodes(t, F)
-                out.append(_Tube(t.name, t.side, t.frames, t.at, t.u, t.r, t.k, t.flesh, _span(P)))
+                out.append(_Tube(t.name, t.side, t.frames, t.at, t.u, t.r, t.k, t.flesh, _span(P), crossed(t.frames, t.side) if t.flesh else ()))
             self.tubes[z] = out
+
+    def activations(self, sk):
+        """Напряжение каждой мышцы в позе, 0…1: {(имя, сторона): доля}."""
+        if sk.life is None:
+            return {}
+        F = Frames(sk)
+        return {(t.name, t.side): self._active(t, self._nodes(t, F)[0], sk) for z in ZONES for t in self.tubes[z] if t.flesh}
+
+    def _active(self, t, P, sk):
+        from .life import activation
+
+        life = sk.life
+        a = activation(life, t.cross, P, sk.p, (self.build.height / 176) ** 3 * (0.55 + 0.45 * self.build.muscle)) if life.torque else 0.0
+        if t.name in GRIP:
+            a = max(a, life.grip.get(t.side, 0.0))
+        return float(1 - (1 - np.clip(a, 0, 1)) * (1 - life.tense))
 
     def pose(self, sk: Skel):
         F = Frames(sk)
+        life = sk.life
         zones = []
         for z in ZONES:
             rows, counts, ks = [], [], []
             for t in self.tubes[z]:
                 P, U = self._nodes(t, F)
-                r = t.r
+                r, k = t.r, t.k
                 if t.flesh and len(P) > 2:
                     # Сухожилие не тянется: всё укорочение забирает брюшко, а объём его постоянен.
                     # Тянется мышца вдоль пути через сустав, а сокращается по прямой, как тетива.
@@ -561,12 +582,53 @@ class Anatomy:
                         step = P[:-2] - P[1:-1]
                         d = np.linalg.norm(step, axis=1, keepdims=True)
                         P[1:-1] += step / np.maximum(d, 1e-6) * np.minimum((1 - x) * chord0 * 0.4, d * 0.4)
+                if life is not None:
+                    P, r, k = self._alive(t, P, r, k, sk)
                 row = _curve(P, U, r)
                 rows.append(row)
                 counts.append(len(row))
-                ks.append(t.k)
+                ks.append(k)
             zones.append((np.vstack(rows), np.array(counts), np.array(ks), self._links(z, sk), self._cuts(z)))
         return Body(self, sk, _native.Flesh(zones))
+
+    def _alive(self, t, P, r, k, sk):
+        """Напряжённая мышца твёрже и выше, мягкое отстаёт от костей, грудная клетка дышит."""
+        life, h = sk.life, self.thick
+        P, r = P.copy(), r.copy()
+        a = self._active(t, P, sk) if t.flesh else 0.0
+        if a > 0 and len(P) > 2:
+            fit = min(self.build.muscle, 1.4) * self.build.grown
+            r[1:-1, 0] *= 1 + 0.06 * a * fit
+            r[1:-1, 1] *= 1 + 0.20 * a * fit
+            if k > 0:
+                k = k * (1 - 0.34 * a)  # рельеф: борозды между твёрдыми мышцами глубже
+        off = life.soft.get((t.name, t.side))
+        if off is not None:
+            w = np.ones(len(P)) if not t.flesh else np.sin(np.pi * np.linspace(0, 1, len(P)))
+            if t.name == "живот":
+                w = np.array([0.1, 1.0, 0.9, 0.4, 0.0])
+            elif t.name == "грудь":  # основание приросло к рёбрам, дальше — всё свободнее
+                w = np.array([0.12, 0.66, 1.0])
+            rest = np.diff(P, axis=0)
+            P += off * w[:, None] * (1 - 0.55 * a)
+            if t.name == "грудь":  # объём постоянен: вытянулась — стала уже, сжалась — круглее
+                q = np.linalg.norm(rest, axis=1).sum() / max(np.linalg.norm(np.diff(P, axis=0), axis=1).sum(), 1e-6)
+                r[1:] *= float(np.clip(q, 0.7, 1.35)) ** 0.5
+        b = life.breath * life.depth
+        if b and t.side and t.frames[0].partition(":")[0] in ("chest", "spine", "pelvis", "clav"):
+            for i, f in enumerate(t.frames):
+                base = f.partition(":")[0]
+                j = base if base in ("chest", "spine") else None
+                if j is None:
+                    continue
+                q = t.at[i]
+                front = float(np.clip(q[1] / (6 * h) + 0.35, 0, 1.4))
+                # Рёбра идут вперёд-вверх и в стороны; живот — только вперёд, вслед за диафрагмой.
+                rise = (0.10, 0.55, 0.42) if base == "chest" else (0.03, 0.62, 0.0)
+                P[i] += sk.R[j] @ v3(np.sign(q[0]) * min(abs(q[0]) / (10 * h), 1) * rise[0], front * rise[1], front * rise[2]) * (b * h)
+            if t.name in ("клетка", "живот"):
+                r[1:] *= 1 + b * np.array([0.012, 0.03])
+        return P, r, k
 
     def _links(self, zone, sk):
         kind, _, n = zone.partition(".")

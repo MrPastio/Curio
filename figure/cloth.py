@@ -287,6 +287,12 @@ class Garment:
     def build_order(self):
         return float(self.layer)
 
+    def holds(self, region):
+        """Какую долю качания мягкого гасит вещь (0…1) в области region: «грудь», «живот», «таз»,
+        «бедро», «голень», «плечо». Свободная почти не держит — только трётся; трикотаж — fitted."""
+        over = {"грудь": "torso", "живот": "torso", "плечо": "torso", "таз": "leg.r.thigh", "бедро": "leg.r.thigh", "голень": "leg.r.shin"}
+        return 0.10 if over[region] in self.covers else 0.0
+
     def over(self, fig):
         """Слой поверх тела и нижних слоёв: при касании вещь впереди на 0,6 см на слой."""
         return {f"{fig.name}.": 0.6 * self.layer}

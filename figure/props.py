@@ -310,3 +310,62 @@ class Phone(_ContactProp):
 
     def _shape(self):
         return "box", (self.w / 2, self.l / 2, self.d / 2), 0., self.edge
+
+
+IRON = Mat("6a6f7c", "474b57", "2e313b", "1b1d25", "0c0d12", bounce="4a5060", sheen="dfe6f2", gloss=0.42, wrap=0.1, name="iron", soft=0.16)
+RUBBER = Mat("e8694a", "c2432f", "87292a", "4e1a22", "240c12", bounce="b8503c", sheen="ffd2b8", gloss=0.22, wrap=0.12, name="rubber", soft=0.16)
+
+
+def _ball(c, r, R, n=11, squash=1.0):
+    a = np.linspace(-np.pi / 2, np.pi / 2, n)[1:-1]
+    return [Section(c + R @ Z * r * squash * np.sin(q), R @ X * r * np.cos(q), R @ Y * r * np.cos(q)) for q in a]
+
+
+@dataclass
+class Kettlebell(_ContactProp):
+    """Гиря. at — середина дужки (там кисть), тело висит по −z. mass — кг: от неё и размер."""
+
+    mass: float = 16.0
+    mat: Mat = IRON
+
+    @property
+    def r(self):
+        return 9.6 * (self.mass / 16.0) ** (1 / 3)
+
+    def surfaces(self):
+        R, r = np.asarray(self.R, float), self.r
+        c = self.to((0, 0, -r * 1.62))
+        body = _ball(c, r, R, 13, 0.96)
+        # Дужка: плечи выходят из шара, сверху — прямой хват под ладонь.
+        bow = np.array([(-0.40, -0.98), (-0.54, -0.66), (-0.55, -0.30), (-0.42, -0.06), (-0.20, 0.0), (0.20, 0.0), (0.42, -0.06), (0.55, -0.30), (0.54, -0.66), (0.40, -0.98)]) * r
+        ax = np.gradient(bow, axis=0)
+        arc = [Section(self.to((x, 0, z)), R @ Y * 1.65, np.cross(R @ unit(v3(dx, 0, dz)), R @ Y) * 1.65) for (x, z), (dx, dz) in zip(bow, ax)]
+        return [Surface(self.name, [densify(body, 2)], self.mat, self.name, streak=False),
+                Surface(f"{self.name}.handle", [densify(arc, 3)], self.mat, self.name, streak=False, joins=((self.name, c + R @ Z * r * 0.9, 4.0),))]
+
+    def _shape(self):
+        return "cylinder", (1.65, 1.65, 9.0)
+
+
+@dataclass
+class Ball(_ContactProp):
+    """Мяч: at — центр, r — радиус, squash — сплющен по z своей системы (удар, лежит под весом)."""
+
+    r: float = 14.0
+    squash: float = 1.0
+    mat: Mat = RUBBER
+
+    def surfaces(self):
+        R = np.asarray(self.R, float)
+        return [Surface(self.name, [densify(_ball(v3(self.at), self.r, R, 15, self.squash), 2)], self.mat, self.name, streak=False, decor=[self._seams])]
+
+    def _seams(self, leaf, p, cam, light):
+        k = float(cam.scale_at(v3(self.at)))
+        for ax in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+            a = np.linspace(0, 2 * np.pi, 49)
+            e1, e2 = (v3(*np.roll(ax, 1)), v3(*np.roll(ax, 2)))
+            pts = [self.to((e1 * np.cos(q) + e2 * np.sin(q)) * self.r * 1.003 * (1, 1, self.squash)) for q in a]
+            surface_line(leaf, p, cam, pts, p.surf.mat.deep, max(0.8, 0.35 * k), 0.75, tin=0.05, tout=0.05, tol=0.8)
+
+    def _shape(self):
+        return "cylinder", (self.r, self.r, self.r)

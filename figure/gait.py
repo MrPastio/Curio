@@ -25,22 +25,21 @@ brisk (широкий шаг, бодрые руки) — пресеты вниз
 """
 
 from dataclasses import dataclass
-from math import ceil, pi
 
 import numpy as np
 
 from .geom import X, Y, rx, rz, v3
-from .rig import RELAXED, SIDES, Plant, Pose
+from .mocap import ANKLE, BODY, orthonormal
+from .rig import RELAXED, SIDES, Plant, Pose, angles_of, local_matrix
+from .stride import LEG, cycle, fitted, scaled
 
-STANCE = 1.2  # сколько шагов стопа на полу после касания: пятка → носок
-LEAD = 0.45  # таз идёт за следами с этим отставанием (в шагах): над серединой между стопами
 TURN_STEP = 40.0  # разворот на месте — не больше стольких градусов за шаг
 
 
 @dataclass(frozen=True)
 class Gait:
-    stride: float = 0.38  # длина шага в ростах
-    cadence: float = 1.8  # шагов в секунду
+    stride: float = 0.385  # длина шага в ростах
+    cadence: float = 1.78  # шагов в секунду
     lift: float = 0.045  # подъём стопы в переносе, доля роста
     bob: float = 0.012  # качание таза вверх-вниз, доля роста
     sway: float = 0.012  # к опорной ноге, доля роста
@@ -49,7 +48,9 @@ class Gait:
     lean: float = 4.0  # наклон корпуса вперёд, градусы
     width: float = 0.0  # шире/уже колея, см
     drop: float = 4.5  # таз опускается со стороны ноги в воздухе, градусы
-    track: float = 0.55  # колея в долях ширины таза: человек ставит стопы почти в линию
+    track: float = 1.0  # колея: 1 — как у живого человека при этой скорости
+    style: str = ""  # характер: sad, old, heavy, proud… (stride.STYLES)
+    run: bool = None  # бег; None — решает скорость, как у человека
 
 
 def _ease(x):
@@ -218,7 +219,17 @@ class Walk:
     """Фигура идёт по следам: pose(t). u0 — шаг в момент t0."""
 
     def __init__(self, rig, track, g: Gait = Gait(), t0=0.0, u0=0.0):
-        self.rig, self.track, self.g, self.t0, self.u0 = rig, track, g, t0, u0
+        self.rig, self.track, self.g, self.t0 = rig, track, g, t0
+        self.leg = rig.thigh("r") + rig.shin("r")
+        # Та же скорость для ребёнка быстрее, чем для взрослого: сравниваем по числу Фруда.
+        speed = g.stride * rig.build.height * g.cadence / self.leg * LEG * (self.leg / 100 / LEG) ** 0.5
+        speed = round(speed, 3)
+        self.step = g.stride * rig.build.height / self.leg
+        c = fitted(cycle(speed, g.style, g.run), self.step, cycle(speed, "", g.run))
+        self.c = scaled(c, g.arms / 22.0, g.turn / 6.0, g.drop / 4.5)
+        self._need = {}
+        self.u0 = self.c.lead - 2 if u0 is None else u0  # отсюда таз ещё не задет первым следом
+        self.still = np.stack([local_matrix(j, RELAXED.get(j, {})) for j in BODY])
 
     def u(self, t):
         return (t - self.t0) * self.g.cadence + self.u0
@@ -231,7 +242,7 @@ class Walk:
             return float("inf")
         # Таз — B-сплайн по следам: замирает, когда все следы в его окне (x−2, x+2) одинаковы.
         m = max((j for j in range(tr.k0, tr.k1) if not _same(tr(j), tr(j + 1))), default=tr.k0 - 2)
-        u = max(m + 2 + LEAD, tr.k1 + 0.18)  # 0.18 — стопа после касания ложится на пол
+        u = max(m + 2 + self.c.lead, tr.k1 + 0.18)  # 0.18 — стопа после касания ложится на пол
         return self.t0 + (u - self.u0) / self.g.cadence
 
     # — следы и стопы —
@@ -242,8 +253,10 @@ class Walk:
         # На ходу колея узкая, у стоящего стопы под тазом: переходит вместе с длиной шага.
         near = [np.linalg.norm(self.track(k + d)[0] - self.track(k + d - 1)[0]) for d in (0, 1)]
         go = _ease(min(near) / (0.5 * self.g.stride * self.rig.build.height))
-        ax = ax * (1 - go * (1 - self.g.track)) + SIDES[n] * self.g.width / 2
-        return v3(c[0], c[1], 0) + rz(h) @ X * ax, h - SIDES[n] * 5
+        out = SIDES[n] * self.c.track * self.leg * self.g.track
+        ax = ax * (1 - go) + out * go + SIDES[n] * self.g.width / 2
+        toe = SIDES[n] * (6 * (1 - go) - self.c.toe_out * go)
+        return v3(c[0], c[1], 0) + rz(h) @ X * ax, h - toe
 
     def _move(self, k, n):
         """Насколько стопа шла на след k с прошлого следа: 0 — стояла, 1 — полный шаг."""
@@ -260,43 +273,81 @@ class Walk:
         L = par + 2 * int(np.floor((u - par) / 2))  # последнее касание
         return self._plant(L, u - L, n)
 
+    @property
+    def stance(self):
+        """Сколько шагов стопа на полу после касания: при ходьбе больше одного, на бегу меньше."""
+        return 2 * self.c.lift
+
     def _plant(self, L, ph, n):
-        """Plant стопы n: последнее касание на шаге L, ph — шагов с него (0…2)."""
-        b = self.rig.build
-        H = b.height
+        """Стопа n: последнее касание на шаге L, ph — шагов с него (0…2) → (Plant, сгиб пальцев).
+
+        В опоре подошва крутится вокруг точки, которая на полу: сначала вокруг пятки, потом вокруг
+        носка. В переносе стопа идёт путём, снятым с живых людей: быстро поднимает пятку, проносит
+        носок над самым полом и заранее вытягивается к касанию."""
+        c, leg = self.c, self.leg
         mi, mo = self._move(L, n), self._move(L + 2, n)
-        if ph <= STANCE or mo == 0:
+        if ph <= self.stance or mo == 0:
             at, hd = self._spot(L, n)
-            pitch = 14 * mi * (1 - _ease(ph / 0.18))  # пятка касается с поднятым носком, стопа ложится
-            heel = 40 * mo * _ease((ph - 0.75) / (STANCE - 0.75))  # перекат на носок перед отрывом
-            if heel > 0:
-                pitch = 0.0
-            elif pitch > 0:
-                # Стопа ложится вращением вокруг пятки, а не вокруг точки под лодыжкой: пятка стоит.
-                hb = 0.2 * b.foot * H
-                Rf = rz(hd)
-                at = at - Rf @ v3(0, hb, 0) + Rf @ rx(pitch) @ v3(0, hb, 0)
-            return Plant(tuple(at), hd, pitch, heel)
-        # Перенос: лодыжка идёт от положения отрыва (стопа на носке) к положению касания (носок
-        # поднят) — оба конца берутся из опорной фазы, поэтому на стыках нет скачка.
-        s = (ph - STANCE) / (2 - STANCE)
-        e = _ease((s - 0.07) / 0.93)  # сначала носок отрывается от пола, потом стопа идёт вперёд
-        P0, P1 = self._plant(L, STANCE, n), self._plant(L + 2, 0.0, n)
-        A0, A1 = _ankle_target(self.rig, P0, n), _ankle_target(self.rig, P1, n)
-        ang0, ang1 = P0.pitch - P0.heel, P1.pitch
-        ang = ang0 + (ang1 - ang0) * _ease((s - 0.15) / 0.85)
-        hd = P0.heading + _wrap(P1.heading - P0.heading) * e
-        lift = max(self.g.lift, 0.035) * H * (0.35 + 0.65 * mo)
-        A = A0 + (A1 - A0) * e + v3(0, 0, lift * np.sin(pi * s))
-        at = A - rz(hd) @ rx(ang) @ v3(0, 0, self.rig.rest[f"ankle.{n}"][2])
-        return Plant(tuple(at), hd, ang, 0.0)
+            pitch, toe = c.foot(min(ph, self.stance) / 2)
+            late = _ease((ph / self.stance - 0.35) / 0.4)  # начало опоры — от прихода, конец — от ухода
+            k = mi * (1 - late) + mo * late
+            return self._stand(at, hd, pitch * k, toe * k, n)
+        P0, t0 = self._plant(L, self.stance, n)
+        P1, t1 = self._plant(L + 2, 0.0, n)
+        go, up, side = c.swing(ph / 2)
+        s = (ph - self.stance) / (2 - self.stance)
+        A = _ankle_target(self.rig, P0, n) * (1 - go) + _ankle_target(self.rig, P1, n) * go
+        hd = P0.heading + _wrap(P1.heading - P0.heading) * _ease(s)
+        pitch, toe = c.foot(ph / 2)
+        a0, _ = c.foot(self.stance / 2)
+        a1, _ = c.foot(0.0)
+        # Тангаж записи — между своими краями; у короткого шага края меньше, форма та же.
+        base = a0 + (a1 - a0) * _ease(s)
+        pitch = P0.pitch + (P1.pitch - P0.pitch) * _ease(s) + (pitch - base) * mo
+        k = self.g.lift / 0.045
+        A = A + v3(0, 0, up * leg * mo * k) + rz(hd) @ X * (side * leg * mo * SIDES[n])
+        # Пальцы распрямляются не в миг отрыва, а за первую треть переноса.
+        toe = toe * mo + (t0 - c.foot(self.stance / 2)[1] * mo) * (1 - s) ** 6 + (t1 - c.foot(0.0)[1] * mo) * s**6
+        P = self._from_ankle(A, hd, pitch)
+        # Подошва сначала отрывается, потом едет: чем дальше от следа, тем выше, до просвета живого
+        # человека (полтора сантиметра). Ложится стопа полого, а не падает на пол в последнем кадре.
+        need = 0.0
+        for q, a, b in zip(self._sole(P, n), self._sole(P0, n), self._sole(P1, n)):
+            off, to = (float(np.linalg.norm(q[:2] - e[:2])) for e in (a, b))
+            need = max(need, 1.4 * np.tanh(off / 1.5) * np.tanh(to / 4.0) - q[2])
+        if need > 0:
+            P = Plant((P.at[0], P.at[1], P.at[2] + need), P.heading, P.pitch)
+        return P, float(toe)
+
+    def _from_ankle(self, A, hd, pitch):
+        at = A - rz(hd) @ rx(pitch) @ v3(0, 0, self.rig.rest["ankle.r"][2])
+        return Plant(tuple(at), float(hd), float(pitch), 0.0)
+
+    def _stand(self, at, hd, pitch, toe, n):
+        """Подошва на полу: пятка (pitch > 0) или носок (pitch < 0) стоит, стопа вращается вокруг."""
+        rig = self.rig
+        Rh = rz(hd)
+        if pitch > 0:
+            y = -0.22 * rig.build.foot * rig.build.height
+            at = v3(at) + Rh @ v3(0, y, 0) - Rh @ rx(pitch) @ v3(0, y, 0)
+        else:  # подушечка под пальцами круглая: стопа перекатывается через неё, а не через ребро
+            y, r = rig.rest[f"toe.{n}"][1] - rig.rest[f"ankle.{n}"][1], rig.rest[f"toe.{n}"][2]
+            at = v3(at) + Rh @ v3(0, y - r * np.radians(pitch), r) - Rh @ rx(pitch) @ v3(0, y, r)
+        return Plant(tuple(at), float(hd), float(pitch), 0.0), float(max(toe, -pitch if pitch < 0 else 0.0))
+
+    def _sole(self, P, n):
+        """Точки пятки и носка, которыми подошва касается пола."""
+        rig, R = self.rig, rz(P.heading) @ rx(P.pitch)
+        y, r = rig.rest[f"toe.{n}"][1] - rig.rest[f"ankle.{n}"][1], rig.rest[f"toe.{n}"][2]
+        ball = v3(P.at) + R @ v3(0, y, r) + rz(P.heading) @ v3(0, r * np.radians(min(P.pitch, 0.0)), -r)
+        return [v3(P.at) + R @ v3(0, -0.22 * rig.build.foot * rig.build.height, 0), ball]
 
     # — тело —
 
     def body(self, u):
         """Центр таза на полу, курс тела и размах (0 — стоит, 1 — идёт полным шагом) в шаге u:
         B-сплайн по следам с отставанием LEAD."""
-        x = u - LEAD
+        x = u - self.c.lead
         f = int(np.floor(x))
         c, dc, h, dh = np.zeros(2), np.zeros(2), 0.0, 0.0
         href = self.track(f)[1]
@@ -311,69 +362,134 @@ class Walk:
 
     def _pose(self, u):
         """Поза в шаге u с естественной высотой таза (без проверки, достают ли ноги)."""
-        rig, g = self.rig, self.g
-        H = rig.build.height
+        rig, g, leg = self.rig, self.g, self.leg
         c, h, a = self.body(u)
-        side = rz(h) @ X
-        z_top = rig.rest["pelvis"][2] - 0.012 * H
-        # Ниже всего сразу после касания: колено опорной ноги принимает вес.
-        z = z_top - a * g.bob * H * (0.5 + 0.5 * np.cos(2 * pi * (u - 0.1)))
-        # К опорной ноге: середина одиночной опоры правой — u ≈ 0.6, левой — 1.6.
-        lat = -a * g.sway * H * np.cos(pi * (u + 0.4))
-        p = v3(c[0], c[1], 0) + side * lat
-        pose = Pose(root=(float(p[0]), float(p[1]), float(z)), heading=float(h))
-        for j, ang in RELAXED.items():
-            pose.set(j, **ang)
-        sw = a * np.cos(pi * u)
-        # Опорная — правая при u ≈ 0.6: таз повисает влево, поясница и грудь возвращают плечи в горизонт.
-        tip = -a * g.drop * np.cos(pi * (u + 0.4))
-        pose.set("pelvis", turn=g.turn * sw, bend=g.lean * 0.4, side=-tip)
-        pose.set("spine", bend=g.lean * 0.6, side=0.75 * tip)
-        pose.set("chest", turn=-g.turn * 1.9 * sw, bend=g.lean * 0.3, side=0.45 * tip)
-        # Голова смотрит вперёд: шея гасит поворот и наклон плеч.
-        pose.set("neck", turn=g.turn * 0.6 * sw, side=-0.2 * tip)
+        R, off = self.c.body(u / 2)
+        ankle = rig.rest["ankle.r"][2]
+        mean = self.c.off[:, 2].mean()
+        z_go = (mean + (off[2] - mean) * g.bob / 0.012) * leg + ankle - ANKLE * leg
+        z_top = rig.rest["pelvis"][2] - 0.3
+        p = v3(c[0], c[1], 0) + rz(h) @ v3(off[0] * leg * g.sway / 0.012, off[1] * leg, 0) * a
+        pose = Pose(root=(float(p[0]), float(p[1]), float(z_top + (z_go - z_top) * a)), heading=float(h), girdle=False)
+        R = orthonormal(self.still * (1 - a) + R * a) if a < 1 else R
+        for j, L in zip(BODY, R):
+            q = angles_of(j, L)
+            q.pop("off", None)
+            if j.startswith("wrist"):
+                q.pop("twist", None)
+            pose.angles[j] = q
+        for j, k in (("pelvis", 0.3), ("spine", 0.45), ("chest", 0.25)):
+            pose.angles[j]["bend"] += (g.lean - 4.0) * k * a
+        pose.angles["neck"]["bend"] -= (g.lean - 4.0) * 0.6 * a  # смотрит всё равно вперёд
         for n in SIDES:
-            arm = -g.arms * sw * (1 if n == "r" else -1)  # рука вперёд с противоположной ногой
-            arm = arm if arm > 0 else 0.78 * arm  # назад плечо идёт меньше, чем вперёд
-            pose.set(f"shoulder.{n}", forward=3 + arm, out=5)
-            pose.set(f"elbow.{n}", bend=14 + max(0.0, arm) * 0.8)
-            pose.plant[n] = self.foot(u, n)
+            pose.plant[n], toe = self.foot(u, n)
+            pose.set(f"toe.{n}", bend=toe)
         return pose
 
     def pose(self, t):
-        """Поза в момент t. Высота таза — естественное качание, но не выше, чем позволяют ноги.
-        Ограничение берётся нижней огибающей с параболами по соседним моментам: таз заранее
-        и плавно опускается перед широкой двойной опорой, а не проваливается за кадр."""
+        """Поза в момент t. Таз идёт плавно, как у живого человека; если ноге не хватает длины, её
+        добирает стопа — задняя раньше поднимает пятку, передняя выше тянет носок (stretch). Для
+        очень широкого шага таз идёт ниже, но весь шаг одинаково, а не проваливается за кадр."""
         u = self.u(t)
         pose = self._pose(u)
-        z = pose.root[2]
-        for du in np.linspace(-0.3, 0.3, 13):
-            zr = _reach_z(self.rig, pose if du == 0 else self._pose(u + du))
-            z = min(z, zr + CURV * du * du)
-        pose.root = (pose.root[0], pose.root[1], float(z))
-        return pose
+        pose.root = (pose.root[0], pose.root[1], float(pose.root[2] - self._dip(u)))
+        return stretch(self.rig, pose)
+
+    def _dip(self, u):
+        """На сколько таз ниже своего обычного пути: гладкий B-сплайн по шагам."""
+        f = int(np.floor(u))
+        return sum(_b3(u - j)[0] * max(self._lack(j + d) for d in (-1, 0, 1)) for j in range(f - 1, f + 3))
+
+    def _lack(self, k):
+        """Сколько сантиметров высоты не хватает ногам около шага k сверх того, что доберёт стопа."""
+        if isinstance(self.track, Straight):
+            k %= 2
+        if k not in self._need:
+            need = 0.0
+            for u in k + np.linspace(-0.45, 0.45, 9):
+                pose = self._pose(u)
+                on = [n for n in SIDES if (u - (n == "l")) % 2 <= self.stance + 1e-9 or not self._move(self._last(u, n) + 2, n)]
+                need = max(need, lack(self.rig, pose, on))
+            self._need[k] = need
+        return self._need[k]
+
+    @staticmethod
+    def _last(u, n):
+        par = 0 if n == "r" else 1
+        return par + 2 * int(np.floor((u - par) / 2))
 
 
-REACH = 0.985  # нога не бывает «в струну»: колено чуть согнуто даже в крайней точке
+REACH = 0.997  # нога не бывает «в струну»: колено чуть согнуто даже в крайней точке
+SOFT = 0.0012  # предел мягкий: колено подходит к нему плавно, без щелчка
 
 
-def _reach_z(rig, pose):
-    """Самая высокая высота таза, при которой обе стопы достают до своих Plant. Бёдра опускаются
-    вместе с тазом ровно на столько же, поэтому хватает одного решения скелета."""
+def _gives(pl):
+    """Сколько см может добрать стопа: уже перекатывается — много, стоит плашмя — почти ничего."""
+    return 0.3 + 1.3 * _ease((abs(pl.pitch) - 2) / 9)
+
+
+def lack(rig, pose, on=tuple(SIDES), sk=None):
+    """На сколько см надо опустить таз, чтобы стопы on достали до пола даже с подъёмом пятки."""
+    sk = sk or rig.solve(pose)
+    need = 0.0
+    for n in on:
+        L = (rig.thigh(n) + rig.shin(n)) * REACH + _gives(pose.plant[n])
+        d = _ankle_target(rig, pose.plant[n], n) - sk.p[f"hip.{n}"]
+        need = max(need, -d[2] - float(np.sqrt(max(0.0, L * L - d[0] ** 2 - d[1] ** 2))))
+    return need
+
+
+def stretch(rig, pose, sk=None):
+    """Ноге не хватает длины — её добирает стопа, как у человека: сзади пятка поднимается раньше
+    (стопа катится через носок), спереди носок тянется вверх (стопа стоит на пятке). Меняет pose."""
+    sk = sk or rig.solve(pose)
+    for n, pl in pose.plant.items():
+        L = rig.thigh(n) + rig.shin(n)
+        A, H, Rh = _ankle_target(rig, pl, n), sk.p[f"hip.{n}"], rz(pl.heading)
+        r, s = float(np.linalg.norm(A - H)), SOFT * L
+        x = (REACH * L - r) / s
+        if x > 7:
+            continue
+        extra = r - (REACH * L - s * float(np.logaddexp(0, x)))
+        ahead = float((Rh.T @ (A - H))[1]) / L
+        goal = r - extra * _ease(abs(ahead) / 0.1)
+        if pl.heel or goal > r - 1e-4:
+            continue
+        up = rig.rest[f"ankle.{n}"][2]
+        if ahead > 0:
+            y, q, sign, most = -0.22 * rig.build.foot * rig.build.height, 0.0, 1, 14.0
+        else:
+            y, q, sign, most = rig.rest[f"toe.{n}"][1] - rig.rest[f"ankle.{n}"][1], rig.rest[f"toe.{n}"][2], -1, 40.0
+        spot = lambda a: v3(0, -q * np.radians(a), 0) - rx(a) @ v3(0, y, q)  # noqa: E731 — где подошва при тангаже a
+        base = spot(pl.pitch)
+        foot = lambda a: v3(pl.at) + Rh @ (spot(a) - base)  # noqa: E731
+        far = lambda a: float(np.linalg.norm(foot(a) + Rh @ rx(a) @ v3(0, 0, up) - H))  # noqa: E731
+        lo, hi, f0, f1 = 0.0, most, r - goal, far(pl.pitch + sign * most) - goal
+        a = most
+        if f1 < 0:
+            for _ in range(12):
+                a = lo + (hi - lo) * float(np.clip(f0 / (f0 - f1), 0.05, 0.95))
+                f = far(pl.pitch + sign * a) - goal
+                if abs(f) < 1e-3:
+                    break
+                lo, hi, f0, f1 = (a, hi, f, f1) if f > 0 else (lo, a, f0, f)
+        to = pl.pitch + sign * a
+        pose.plant[n] = Plant(tuple(foot(to)), pl.heading, float(to), pl.heel, pl.pole)
+        if sign < 0:
+            pose.set(f"toe.{n}", bend=float(pose.angles.get(f"toe.{n}", {}).get("bend", 0.0) + a))
+    return pose
+
+
+def _reach_z(rig, pose, on=tuple(SIDES)):
+    """Самая высокая высота таза, при которой стопы достают до своих Plant без подъёма пятки. Бёдра
+    опускаются вместе с тазом ровно на столько же, поэтому хватает одного решения скелета."""
     sk = rig.solve(pose)
     need = 0.0
-    for n in SIDES:
-        Hj = sk.p[f"hip.{n}"]
+    for n in on:
         L = (rig.thigh(n) + rig.shin(n)) * REACH
-        d = _ankle_target(rig, pose.plant[n], n) - Hj
-        horiz = float(np.linalg.norm(d[:2]))
-        ok = np.sqrt(max(0.0, L * L - horiz * horiz))
-        need = max(need, -d[2] - ok)
+        d = _ankle_target(rig, pose.plant[n], n) - sk.p[f"hip.{n}"]
+        need = max(need, -d[2] - np.sqrt(max(0.0, L * L - d[0] ** 2 - d[1] ** 2)))
     return pose.root[2] - need
-
-
-CURV = 230.0  # см на шаг²: сколько таз может прогнуть свою траекторию — ускорение ≈ 2·CURV·cadence²
-START = LEAD - 2  # в этом шаге B-сплайн таза ещё не задевает первый сдвинутый след
 
 
 def walk(rig, t, start=(0.0, 0.0), heading=0.0, g: Gait = Gait(), t0=0.0):
@@ -385,7 +501,7 @@ def go(rig, path, t0=0.0, g: Gait = Gait(), face=None, start_heading=None):
     """Проход по пути с места и до остановки. До t0 фигура стоит у начала пути (лицом по пути или
     к start_heading — тогда сначала развернётся на месте), после w.t_end стоит в конце (лицом
     к face, если задан). Первым шагает правая стопа."""
-    return Walk(rig, path_steps(rig, path, g, face, start_heading), g, t0, u0=START)
+    return Walk(rig, path_steps(rig, path, g, face, start_heading), g, t0, u0=None)
 
 
 def turn(rig, at, heading, to, t0=0.0, g: Gait = Gait()):
@@ -394,7 +510,7 @@ def turn(rig, at, heading, to, t0=0.0, g: Gait = Gait()):
     h = float(heading)
     steps = [(c, h), (c, h)]
     steps += _turn_steps(c, h, h + _wrap(to - h), 0)
-    return Walk(rig, Track(steps, k0=-2), g, t0, u0=START)
+    return Walk(rig, Track(steps, k0=-2), g, t0, u0=None)
 
 
 def _ankle_target(rig, pl, n):
@@ -409,6 +525,16 @@ def _ankle_target(rig, pl, n):
     return v3(pl.at) + foot_R @ v3(0, 0, ankle_h)
 
 
-BRISK = Gait(stride=0.42, cadence=2.0, arms=30, lean=3)
-TIRED = Gait(stride=0.3, cadence=1.5, lift=0.03, bob=0.008, arms=10, lean=10)
-OLD = Gait(stride=0.26, cadence=1.7, lift=0.025, bob=0.006, sway=0.016, turn=3, arms=6, lean=9, width=6)
+def styled(name, **kw):
+    """Походка с характером живого человека (stride.STYLES): его шаг и темп, если не заданы свои."""
+    c = cycle(1.0, name)
+    ref = 0.471  # нога эталона в долях роста
+    base = dict(stride=c.step * ref, cadence=2 / c.T, style=name)
+    return Gait(**{**base, **kw})
+
+
+BRISK = Gait(stride=0.45, cadence=1.95)
+RUN = Gait(stride=0.7, cadence=2.68)
+JOG = Gait(stride=0.6, cadence=2.58)
+TIRED = Gait(stride=0.31, cadence=1.4, arms=16, lean=6, style="slack")
+OLD = Gait(stride=0.2, cadence=1.75, style="old")

@@ -93,13 +93,16 @@ def _features(fem, young, age, nose, jaw):
         ([(0.270, 0.14, 0.235, 0.050, 0.085), (0.290, 0.00, 0.215, 0.045, 0.080)], X, 0.07, True, False),
         ([(0.195, 0.215, 0.005, 0.060 * full, 0.090 * full), (0.160, 0.235, -0.100, 0.055 * full, 0.085 * full)], X, 0.08, True, False),
         # наружный край глазницы — от брови к скуле; мягкие ткани у угла рта
-        ([(0.236, 0.292, 0.262, 0.040, 0.036), (0.252, 0.272, 0.200, 0.036, 0.034), (0.250, 0.250, 0.135, 0.042, 0.040)], X, 0.05, True, False),
+        ([(0.232, 0.284, 0.264, 0.040, 0.034), (0.250, 0.252, 0.200, 0.036, 0.034), (0.246, 0.240, 0.135, 0.044, 0.040)], X, 0.07, True, False),
         ([(0.120, 0.325, -0.035, 0.050 * full, 0.050), (0.118, 0.318, -0.110, 0.052 * full, 0.050), (0.105, 0.310, -0.180, 0.050 * full, 0.050)],
          X, 0.06, True, False),
         # брыли: овал опускается с возрастом
         ([(0.205, 0.165, -0.165, 0.050 * max(age, 0.05), 0.055 * max(age, 0.05)), (0.150, 0.250, -0.205, 0.040 * max(age, 0.05), 0.040 * max(age, 0.05))],
          X, 0.05, True, False),
-        ([(0.100, 0.455, 0.198, 0.042, 0.036), (0.190, 0.412, 0.196, 0.046, 0.034)], Z, 0.08, True, True),
+        ([(0.092, 0.450, 0.200, 0.036, 0.032), (0.165, 0.432, 0.198, 0.034, 0.028)], Z, 0.08, True, True),
+        # веки и мягкое вокруг глаза: яблоко лежит в подушке, а не в яме
+        ([(0.098, 0.352, 0.244, 0.022, 0.020), (0.150, 0.362, 0.252, 0.026, 0.022), (0.205, 0.322, 0.240, 0.030, 0.026)], Z, 0.045, True, False),
+        ([(0.098, 0.356, 0.158, 0.022, 0.020), (0.150, 0.360, 0.146, 0.026, 0.024), (0.208, 0.312, 0.158, 0.030, 0.028)], Z, 0.045, True, False),
         ([(*EYE, EYE_R, EYE_R)], X, 0.035, True, False),
         ([(0, 0.402, 0.240, 0.032, 0.034), (0, 0.418 + 0.012 * n, 0.165, 0.030 * n, 0.046 * n), (0, 0.436 + 0.030 * n, 0.090 - low, 0.036 * n, 0.050 * n),
           (0, 0.440 + 0.036 * n, 0.048 - low, 0.045 * n, 0.042 * n)], X, 0.028, False, False),
@@ -484,6 +487,8 @@ def _face(leaf, p, cam, light):
 
 
 def _cheeks(c):
+    if c.st.skin.derm is not None:  # румянец — это кровь: он уже в коже (skinmap)
+        return
     for s in (1, -1):
         q = c.face(s * 0.185, 0.055)
         f = c.facing(q, (s * 0.55, 0.8, 0))
@@ -582,6 +587,12 @@ def _mix(a, b, t):
 
 def _mouth(c):
     st, q, m = c.st, c.q, c.st.skin
+    life = c.sk.life
+    lips = st.lips
+    if m.derm is not None and life is not None and life.climate is not None:
+        from .skinlight import tinted
+
+        lips = tinted(lips, m.derm, life.climate.blood["lips"] ** 0.8, life.climate.oxygen["lips"])
     mid = c.face(0, -0.128)
     f = c.facing(mid, (0, 1, -0.05))
     if f < 0.03:
@@ -598,8 +609,8 @@ def _mouth(c):
     top = np.stack([c.face(half * x, z, 0.001) for x, z in zip(n, top_z)])
     low = np.stack([c.face(half * x * 0.94, z, 0.001) for x, z in zip(n, low_z)])
     rich = 0.34 + 0.30 * q.fem
-    c.fill(c.open(np.vstack([seam, top[::-1]])), _mix(st.lips, "6a2a34", 0.25), (rich + 0.12) * a)
-    c.fill(c.open(np.vstack([seam, low[::-1]])), st.lips, rich * a)
+    c.fill(c.open(np.vstack([seam, top[::-1]])), _mix(lips, "6a2a34", 0.25), (rich + 0.12) * a)
+    c.fill(c.open(np.vstack([seam, low[::-1]])), lips, rich * a)
     u = c.xy(c.face(0.012, float(low_z[7]) * 0.5 - 0.064, 0.0)[None])[0]
     c.leaf.glow(u[0], u[1], 0.030 * c.px, 0.010 * c.px, m.sheen or m.lit, 0.4 * a * f)
     c.line(seam, "4a1f2b", c.lw * 1.35, 0.9 * a, tin=0.2, tout=0.2, prof=((n + 1) / 2, 0.75 + 0.35 * np.cos(np.pi * n) ** 2), tol=0.6)

@@ -201,6 +201,11 @@ class Build:
         """0 — ребёнок (6 голов и меньше), 1 — взрослый: развитие мышц и формы таза."""
         return float(np.clip((self.heads - 6.0) / 0.9, 0, 1))
 
+    @property
+    def adult(self):
+        """Мягкие ткани женской фигуры и бёдер двигаются отдельно от костей только у взрослых."""
+        return self.grown >= 1 and self.name not in ("teen", "girl", "boy", "child")
+
 
 MAN = Build()
 WOMAN = Build(164, 7.3, 0.505, 0.092, 0.058, 0.106, 0.148, 0.97, sex="f", name="woman", muscle=0.72, fat=0.35)
@@ -285,6 +290,8 @@ class Pose:
     plant: dict = field(default_factory=dict)  # 'r'/'l' → Plant
     look: tuple = None  # точка взгляда в мире
     look_share: float = 0.45  # доля поворота на шею (остальное — голова)
+    girdle: bool = True  # поднятая рука сама ведёт ключицу; False — ключица задана точно (запись, физика)
+    life: object = None  # life.Life: напряжение мышц, дыхание, качание мягкого, погода
 
     def copy(self, **kw):
         p = replace(self, angles={k: dict(v) for k, v in self.angles.items()}, reach=dict(self.reach), plant=dict(self.plant))
@@ -325,6 +332,7 @@ class Skel:
     R: dict
     L: dict
     notes: list
+    life: object = None
 
     def length(self, a, b):
         return float(np.linalg.norm(self.p[a] - self.p[b]))
@@ -349,6 +357,7 @@ class Rig:
 
     def __init__(self, build: Build = MAN):
         self.build = build
+        self.wear = ()  # что на теле: одежда держит мягкое (life.held); список ставит Figure
         self.rest = rest_positions(build)
         self.offset = {}
         for j, par in JOINTS:
@@ -401,7 +410,7 @@ class Rig:
         arrays = _native.forward(rp, root_R.tolist(), _PARENTS, offsets, turns)
         p, R, L = (dict(zip(ORDER, values)) for values in arrays)
         for n in SIDES:
-            if n not in pose.reach:
+            if pose.girdle and n not in pose.reach:
                 self._girdle(n, p, R, L)
         for n, goal in pose.plant.items():
             self._plant(n, goal, p, R, L, notes, root_R)
@@ -409,7 +418,7 @@ class Rig:
             self._reach(n, goal, p, R, L, notes)
         if pose.look is not None:
             self._look(pose.look, pose.look_share, p, R, L, notes)
-        sk = Skel(b, p, R, L, notes)
+        sk = Skel(b, p, R, L, notes, pose.life)
         return sk
 
     # ---------------- IK
@@ -504,7 +513,7 @@ class Rig:
             toe_ground = v3(goal.at) + heading @ v3(0, self.rest[to][1] - self.rest[an][1], 0)
             A = toe_ground + foot_R @ (v3(0, 0, ankle_h) - v3(0, self.rest[to][1] - self.rest[an][1], 0))
         Hj = p[hp]
-        pole = goal.pole if goal.pole is not None else Hj + heading @ Y * 50 + v3(0, 0, -10)
+        pole = goal.pole if goal.pole is not None else Hj + unit(np.cross(heading @ X, v3(A) - Hj)) * 200
         K, A = self.two_bone(Hj, A, self.thigh(n), self.shin(n), pole, notes, f"нога {n}")
         u = unit(K - Hj)
         f = unit(A - K)

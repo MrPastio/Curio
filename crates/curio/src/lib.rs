@@ -14,6 +14,7 @@
 
 pub mod audio;
 pub mod core;
+pub mod dynamics;
 pub mod fabric;
 pub mod flesh;
 pub mod geometry;

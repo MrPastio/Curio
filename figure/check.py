@@ -15,7 +15,7 @@
 - floor — стопа ушла под пол;
 - balance — стоит, а центр масс вышел за стопы больше чем на 3 см (предупреждение: поза «падает»);
 - jump — рывок: скорость сустава скачком меняется больше чем на 6000 см/с² (переброс локтя,
-  перепутанная поза) или выше 15 м/с.
+  перепутанная поза) или выше 15 м/с; для быстрых движений порог растёт со скоростью и agile.
 """
 
 from dataclasses import dataclass, field
@@ -40,6 +40,7 @@ class Issue:
 @dataclass
 class Checker:
     fps: float = 24.0
+    agile: float = 1.0  # во сколько раз резче обычного можно двигаться: бег, удар, прыжок — 3
     issues: list = field(default_factory=list)
     _prev: dict = field(default_factory=dict)
     _seen: set = field(default_factory=set)
@@ -57,6 +58,10 @@ class Checker:
             for note in sk.notes:
                 # Взгляд за пределом поворота головы — поза живая, просто глаза доводят: предупреждение.
                 soft = isinstance(note, tuple) and note and note[0] == "look_limit"
+                if isinstance(note, tuple) and note and note[0] == "unreachable" and abs(note[2]) < 0.3:
+                    if abs(note[2]) < 0.1:
+                        continue  # меньше миллиметра до цели — нога просто выпрямлена
+                    soft = True
                 self.add(t, "ik", name, str(note), WARN if soft else ERROR)
             if name not in self._seen:
                 self._seen.add(name)
@@ -87,7 +92,9 @@ class Checker:
                         v = (p - prev[1].p[j]) / dt
                         speed = float(np.linalg.norm(v))
                         acc = float(np.linalg.norm(v - prev[2][j])) / dt if prev[2] is not None else 0.0
-                        if speed > 1500 or acc > 6000:
+                        # Останавливаются так же резко, как двигались: мерой служит и прошлая скорость.
+                        fast = max(speed, float(np.linalg.norm(prev[2][j]))) if prev[2] is not None else speed
+                        if speed > 1500 or acc > 6000 * max(self.agile, 1 + (fast / 300) ** 2):
                             self.add(t, "jump", name, f"{j}: {speed:.0f} см/с, ускорение {acc:.0f} см/с²")
                             break
                     rest = fig.rig.rest
@@ -99,10 +106,16 @@ class Checker:
                         pts = []
                         for s_ in (prev[1], sk):
                             heel = s_.p[f"ankle.{n}"] + s_.R[f"ankle.{n}"] @ np.array([0.0, -hb, -ah])
-                            pts.append({"пятка": heel, "носок": s_.p[f"toe.{n}"]})
+                            # Подушечка стопы круглая: на перекате её центр едет вперёд на r·угол,
+                            # а касание остаётся на месте. Это качение, не скольжение.
+                            f = s_.R[f"ankle.{n}"] @ np.array([0.0, 1.0, 0.0])
+                            roll = rest[f"toe.{n}"][2] * np.arcsin(np.clip(f[2], -1, 1)) * f / max(np.hypot(f[0], f[1]), 0.2)
+                            pts.append({"пятка": heel, "носок": s_.p[f"toe.{n}"] + roll * (1, 1, 0)})
                         for j, h0 in (("пятка", 0.0), ("носок", rest[f"toe.{n}"][2])):
                             a0, a1 = pts[0][j], pts[1][j]
-                            if a0[2] < h0 + 0.8 and a1[2] < h0 + 0.8:
+                            # На полу — это ближе трёх миллиметров: перед касанием стопа законно
+                            # идёт полого, в полусантиметре над полом.
+                            if a0[2] < h0 + 0.3 and a1[2] < h0 + 0.3:
                                 dd = float(np.linalg.norm((a1 - a0)[:2]))
                                 if dd > 0.6:
                                     self.add(t, "foot_slide", name, f"{j} {n} уехала на {dd:.1f} см", WARN)

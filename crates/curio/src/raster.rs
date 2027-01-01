@@ -38,7 +38,7 @@ pub struct Mesh<'a> {
     pub uv: &'a [f64],
     /// `(V,)` глубина
     pub d: &'a [f64],
-    /// `(V, 3)` нормаль в мире
+    /// `(V, 3)` нормаль в мире (в `layer` — любые `width` чисел на вершину)
     pub n: Option<&'a [f64]>,
     /// `(T, 3)` индексы вершин
     pub tri: &'a [i64],
@@ -46,9 +46,27 @@ pub struct Mesh<'a> {
 
 /// Ближний слой: глубина `ny × nx` (`inf` вне сеток) и нормаль `ny × nx × 3`, если нужна.
 pub fn rasterize(meshes: &[Mesh], g: Grid, want_normal: bool) -> (Vec<f64>, Option<Vec<f64>>) {
+    let (depth, mut nrm) = layer(meshes, g, if want_normal { 3 } else { 0 });
+    if let Some(nb) = nrm.as_mut() {
+        for (k, d) in depth.iter().enumerate() {
+            if d.is_finite() {
+                let q = &mut nb[3 * k..3 * k + 3];
+                let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt().max(1e-9);
+                for v in q.iter_mut() {
+                    *v /= len;
+                }
+            }
+        }
+    }
+    (depth, nrm)
+}
+
+/// То же для любых величин в вершинах: `Mesh::n` — `(V, width)`, на выходе `ny × nx × width` без
+/// нормировки. Так по коже едут кровь, пот, загар и координаты самой кожи.
+pub fn layer(meshes: &[Mesh], g: Grid, width: usize) -> (Vec<f64>, Option<Vec<f64>>) {
     let (nx, ny) = (g.nx, g.ny);
     let mut depth = vec![f64::INFINITY; nx * ny];
-    let mut nrm = if want_normal { Some(vec![0f64; nx * ny * 3]) } else { None };
+    let mut nrm = if width > 0 { Some(vec![0f64; nx * ny * width]) } else { None };
     if meshes.is_empty() || nx == 0 || ny == 0 {
         return (depth, nrm);
     }
@@ -118,11 +136,9 @@ pub fn rasterize(meshes: &[Mesh], g: Grid, want_normal: bool) -> (Vec<f64>, Opti
                         if d < dep[k] {
                             dep[k] = d;
                             if let (Some(nb), Some(n)) = (nb.as_deref_mut(), m.n) {
-                                let mut q = [0f64; 3];
-                                for (c, qc) in q.iter_mut().enumerate() {
-                                    *qc = l0 * n[3 * ia + c] + l1 * n[3 * ib + c] + l2 * n[3 * ic + c];
+                                for (c, qc) in nb[width * k..width * (k + 1)].iter_mut().enumerate() {
+                                    *qc = l0 * n[width * ia + c] + l1 * n[width * ib + c] + l2 * n[width * ic + c];
                                 }
-                                nb[3 * k..3 * k + 3].copy_from_slice(&q);
                             }
                         }
                     }
@@ -133,21 +149,10 @@ pub fn rasterize(meshes: &[Mesh], g: Grid, want_normal: bool) -> (Vec<f64>, Opti
     let ntri: usize = meshes.iter().map(|m| m.tri.len() / 3).sum();
     let cost = ntri * 8 + nx * ny;
     match normals_out.as_mut() {
-        Some(nb) => par::chunks2_mut(&mut depth, band * nx, nb, band * nx * 3, cost, |jb, dep, n| {
+        Some(nb) => par::chunks2_mut(&mut depth, band * nx, nb, band * nx * width, cost, |jb, dep, n| {
             work(jb, dep, Some(n))
         }),
         None => par::chunks_mut(&mut depth, band * nx, cost, |jb, dep| work(jb, dep, None)),
-    }
-    if let Some(nb) = normals_out.as_mut() {
-        for (k, d) in depth.iter().enumerate() {
-            if d.is_finite() {
-                let q = &mut nb[3 * k..3 * k + 3];
-                let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt().max(1e-9);
-                for v in q.iter_mut() {
-                    *v /= len;
-                }
-            }
-        }
     }
     (depth, normals_out)
 }
